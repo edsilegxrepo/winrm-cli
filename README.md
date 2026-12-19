@@ -11,11 +11,25 @@ Built against [`github.com/masterzen/winrm`](https://github.com/masterzen/winrm)
 
 ## Building
 
+`Makefile` delegates to the external build engine (`BUILD_GO`, defaulting to `../../private/devops/build_tasks/build_go.sh`) and writes all build artifacts **outside the repository** — binaries to `BIN_DIR` (default `../bin` relative to the workspace `code/` root) and release packages to `DIST_DIR` (default `../distrib`):
+
 ```sh
-make vet
-make test
-make build          # emits bin/winrm-cli (static Linux ELF, CGO_ENABLED=0)
-make build-windows  # emits bin/windows/winrm-cli.exe (PE32+)
+make lint           # mod tidy, gofumpt, go vet, golangci-lint, govulncheck, gosec (alias: make vet)
+make test           # go test -v -cover ./...
+make build          # emits $BIN_DIR/winrm-cli (static Linux ELF, CGO_ENABLED=0)
+make build-windows  # emits $BIN_DIR/winrm-cli.exe (PE32+)
+make build-all      # builds both Linux and Windows binaries
+make package        # builds release archives, RPM, and DEB into $DIST_DIR
+make clean          # removes built winrm-cli artifacts from $BIN_DIR and $DIST_DIR
+```
+
+### Standalone Go Build (without `build_go.sh`)
+
+```sh
+go vet ./...
+go test -trimpath -buildvcs=false -v ./...
+CGO_ENABLED=0 GOOS=linux   go build -trimpath -buildvcs=false -buildmode=pie -ldflags "-s -w -X main.version=2.0.0" -o ../bin/winrm-cli ./cmd/winrm-cli
+CGO_ENABLED=0 GOOS=windows go build -trimpath -buildvcs=false -buildmode=pie -ldflags "-s -w -X main.version=2.0.0" -o ../bin/winrm-cli.exe ./cmd/winrm-cli
 ```
 
 ## Subcommands

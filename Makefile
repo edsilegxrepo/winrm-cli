@@ -1,25 +1,29 @@
-BIN_NAME := winrm-cli
-CMD_PATH := ./cmd/winrm-cli
-VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS  := -s -w -X main.version=$(VERSION)
+BUILD_GO ?= ../../private/devops/build_tasks/build_go.sh
+GO_TASK  := bash $(BUILD_GO)
 
-.PHONY: all build build-windows test vet clean
+.PHONY: all build build-windows build-all test vet lint package clean
 
-all: vet test build
+all: lint test build
 
 build:
-	mkdir -p bin
-	CGO_ENABLED=0 GOOS=linux go build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o bin/$(BIN_NAME) $(CMD_PATH)
+	$(GO_TASK) --linux --compile-only
 
 build-windows:
-	mkdir -p bin/windows
-	CGO_ENABLED=0 GOOS=windows go build -buildmode=pie -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o bin/windows/$(BIN_NAME).exe $(CMD_PATH)
+	$(GO_TASK) --windows --compile-only
 
-vet:
-	go vet ./...
+build-all:
+	$(GO_TASK) --all-platform --compile-only
 
 test:
-	go test -trimpath -buildvcs=false -v ./...
+	$(GO_TASK) --testsuite
+
+lint:
+	$(GO_TASK) --lint-only
+
+vet: lint
+
+package:
+	$(GO_TASK) --all-pkg
 
 clean:
-	rm -rf bin
+	$(GO_TASK) --clean
