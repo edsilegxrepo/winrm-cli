@@ -1,0 +1,566 @@
+package config
+
+import (
+	"cmp"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// AuthMode identifies the WinRM authentication transport.
+type AuthMode string
+
+const (
+	AuthBasic    AuthMode = "basic"
+	AuthNTLM     AuthMode = "ntlm"
+	AuthKerberos AuthMode = "kerberos"
+	AuthCredSSP  AuthMode = "credssp"
+	AuthCert     AuthMode = "cert"
+)
+
+// ValidAuthModes lists every supported authentication mode.
+var ValidAuthModes = []AuthMode{
+	AuthBasic,
+	AuthNTLM,
+	AuthKerberos,
+	AuthCredSSP,
+	AuthCert,
+}
+
+// ValidNTLMMinKeyBits lists accepted minimum NTLM key lengths in bits.
+var ValidNTLMMinKeyBits = []int{0, 40, 56, 128}
+
+// ValidTLSMinVersions lists accepted minimum TLS versions.
+var ValidTLSMinVersions = []string{"1.2", "1.3"}
+
+// ParseISO8601Duration parses WinRM PT[H][M][S] durations (including fractional seconds, e.g. PT1.5S),
+// enforcing strict H -> M -> S unit order and rejecting int64 duration overflows.
+func ParseISO8601Duration(s string) (time.Duration, error) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(strings.ToUpper(s)), "PT")
+	if !ok || rest == "" {
+		return 0, fmt.Errorf("must be an ISO-8601 duration (e.g. PT60S, PT2M30S), got %q", s)
+	}
+	var (
+		total     time.Duration
+		numStart  = -1
+		seenDot   bool
+		lastOrder int
+	)
+	for i := 0; i < len(rest); i++ {
+		ch := rest[i]
+		if ch >= '0' && ch <= '9' {
+			if numStart < 0 {
+				numStart = i
+			}
+			continue
+		}
+		if ch == '.' && !seenDot && numStart >= 0 {
+			seenDot = true
+			continue
+		}
+		if numStart < 0 {
+			return 0, fmt.Errorf("invalid ISO-8601 duration %q", s)
+		}
+		numStr := rest[numStart:i]
+		numStart = -1
+		hasDot := seenDot
+		seenDot = false
+		if numStr[len(numStr)-1] == '.' {
+			return 0, fmt.Errorf("invalid ISO-8601 duration %q", s)
+		}
+
+		order, unit, valid := isoUnit(ch)
+		if !valid {
+			return 0, fmt.Errorf("invalid ISO-8601 duration %q", s)
+		}
+		if order <= lastOrder {
+			return 0, fmt.Errorf("out-of-order or duplicate unit %q in ISO-8601 duration %q", string(ch), s)
+		}
+		lastOrder = order
+		if hasDot && ch != 'S' {
+			return 0, fmt.Errorf("fractional values are only supported on seconds in %q", s)
+		}
+		add, err := parseISODurationPart(numStr, unit, hasDot, s)
+		if err != nil {
+			return 0, err
+		}
+		if total > time.Duration(math.MaxInt64)-add {
+			return 0, fmt.Errorf("overflowing ISO-8601 duration %q", s)
+		}
+		total += add
+	}
+	if numStart >= 0 || total <= 0 {
+		return 0, fmt.Errorf("invalid ISO-8601 duration %q", s)
+	}
+	return total, nil
+}
+
+func isoUnit(ch byte) (order int, unit time.Duration, ok bool) {
+	switch ch {
+	case 'H':
+		return 1, time.Hour, true
+	case 'M':
+		return 2, time.Minute, true
+	case 'S':
+		return 3, time.Second, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func parseISODurationPart(numStr string, unit time.Duration, hasDot bool, raw string) (time.Duration, error) {
+	if hasDot {
+		f, err := strconv.ParseFloat(numStr, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f*float64(time.Second) > float64(math.MaxInt64) {
+			return 0, fmt.Errorf("invalid or overflowing ISO-8601 duration %q", raw)
+		}
+		return time.Duration(f * float64(time.Second)), nil
+	}
+	var n int64
+	limit := math.MaxInt64 / int64(unit)
+	for i := 0; i < len(numStr); i++ {
+		d := int64(numStr[i] - '0')
+		if n > (limit-d)/10 {
+			return 0, fmt.Errorf("invalid or overflowing ISO-8601 duration %q", raw)
+		}
+		n = n*10 + d
+	}
+	return time.Duration(n) * unit, nil
+}
+
+// Default constants shared across config parsing and validation.
+const (
+	DefaultHTTPPort          = 5985
+	DefaultHTTPSPort         = 5986
+	DefaultTimeout           = 60 * time.Second
+	DefaultOpTimeout         = "PT60S"
+	DefaultLocale            = "en-US"
+	DefaultEnvelopeSize      = 153600
+	MinEnvelopeSize          = 16384
+	DefaultTLSMinVersion     = "1.2"
+	DefaultKrbConf           = "/etc/krb5.conf"
+	DefaultCredSSPMinVersion = 5
+	MinCredSSPVersion        = 2
+	MaxCredSSPVersion        = 5
+	MaxRetries               = 5
+)
+
+// Config holds execution, authentication, TLS, proxy, and diagnostic configuration.
+type Config struct {
+	Host              string
+	Port              int
+	HTTPS             bool
+	RequireHTTPS      bool
+	Auth              AuthMode
+	Username          string
+	Password          string
+	PasswordSet       bool
+	EnvPasswordSet    bool
+	PasswordEnv       string
+	AskPass           bool
+	Encrypt           bool
+	NTLMMinKeyBits    int
+	CredSSPMinVersion int
+	Realm             string
+	CCache            string
+	KrbConf           string
+	SPN               string
+	ClientCert        string
+	ClientKey         string
+	CACert            string
+	Insecure          bool
+	TLSServerName     string
+	TLSMinVersion     string
+	Timeout           time.Duration
+	OpTimeout         string
+	CmdTimeout        time.Duration
+	Locale            string
+	EnvelopeSize      int
+	Proxy             string
+	SOCKS5            string
+	Retries           int
+	JSON              bool
+	Debug             bool
+	PowerShell        bool
+	PSFile            string
+	ScriptRoot        string
+	ScriptSHA256      string
+	ShellID           string
+	ConfigFile        string
+	Command           string
+	Args              []string
+
+	// RequireCommand toggles whether a positional command (or --ps-file) is required.
+	// False for read-only subcommands like `check`.
+	RequireCommand bool
+	// SetFlags tracks explicitly passed CLI flags (used to reject inapplicable flags).
+	SetFlags map[string]bool
+	// EnvLookup optionally overrides os.LookupEnv for deterministic testing.
+	EnvLookup func(string) (string, bool)
+	// PromptPassword optionally overrides interactive password prompting for testing.
+	PromptPassword func(prompt string) (string, error)
+}
+
+// Defaults returns a Config populated with secure baseline defaults.
+func Defaults() Config {
+	return Config{
+		Auth:              AuthBasic,
+		CredSSPMinVersion: DefaultCredSSPMinVersion,
+		KrbConf:           DefaultKrbConf,
+		TLSMinVersion:     DefaultTLSMinVersion,
+		Timeout:           DefaultTimeout,
+		OpTimeout:         DefaultOpTimeout,
+		Locale:            DefaultLocale,
+		EnvelopeSize:      DefaultEnvelopeSize,
+		RequireCommand:    true,
+	}
+}
+
+func (c Config) lookupEnv(key string) (string, bool) {
+	if c.EnvLookup != nil {
+		return c.EnvLookup(key)
+	}
+	return os.LookupEnv(key)
+}
+
+func (c Config) isSet(name string) bool {
+	return c.SetFlags != nil && c.SetFlags[name]
+}
+
+// hasPasswordAuth returns true when explicit username/password credentials were supplied.
+func (c Config) hasPasswordAuth() bool {
+	return c.PasswordSet || c.EnvPasswordSet || c.PasswordEnv != "" || c.AskPass || strings.TrimSpace(c.Username) != ""
+}
+
+// EffectivePort resolves the target TCP port (5986 for HTTPS, 5985 for HTTP when unset).
+func (c Config) EffectivePort() int {
+	if c.Port != 0 {
+		return c.Port
+	}
+	if c.HTTPS {
+		return DefaultHTTPSPort
+	}
+	return DefaultHTTPPort
+}
+
+// EffectiveProto returns "https" or "http".
+func (c Config) EffectiveProto() string {
+	if c.HTTPS {
+		return "https"
+	}
+	return "http"
+}
+
+// EffectiveCCache returns --ccache, falling back to KRB5CCNAME (with FILE: prefix removed)
+// only when explicit password credentials were not supplied.
+func (c Config) EffectiveCCache() string {
+	if c.CCache != "" {
+		return c.CCache
+	}
+	if c.hasPasswordAuth() {
+		return ""
+	}
+	val, _ := c.lookupEnv("KRB5CCNAME")
+	return StripFilePrefix(val)
+}
+
+// EffectiveSPN returns --spn, falling back to HTTP/<host>.
+func (c Config) EffectiveSPN() string {
+	return cmp.Or(c.SPN, "HTTP/"+c.Host)
+}
+
+// ParseTLSMinVersion converts TLSMinVersion ("1.2" or "1.3") to its crypto/tls constant.
+func (c Config) ParseTLSMinVersion() (uint16, error) {
+	switch c.TLSMinVersion {
+	case "", "1.2":
+		return tls.VersionTLS12, nil
+	case "1.3":
+		return tls.VersionTLS13, nil
+	default:
+		return 0, fmt.Errorf("unsupported --tls-min-version %q (valid: 1.2, 1.3)", c.TLSMinVersion)
+	}
+}
+
+// StripFilePrefix removes a leading FILE: (case-insensitive) prefix from a Kerberos ccache spec.
+func StripFilePrefix(val string) string {
+	if trimmed, ok := strings.CutPrefix(val, "FILE:"); ok {
+		return trimmed
+	}
+	if trimmed, ok := strings.CutPrefix(val, "file:"); ok {
+		return trimmed
+	}
+	return val
+}
+
+// IsIPHost reports whether Host parses as an IPv4 or IPv6 literal.
+func (c Config) IsIPHost() bool {
+	_, err := netip.ParseAddr(c.Host)
+	return err == nil
+}
+
+// ResolvePassword reads the password from PasswordEnv or PromptPassword if configured.
+// It returns a copy of Config with Password populated without mutating global state.
+func (c Config) ResolvePassword() (Config, error) {
+	if c.PasswordEnv != "" {
+		val, ok := c.lookupEnv(c.PasswordEnv)
+		if !ok {
+			return c, fmt.Errorf("environment variable %q specified by --password-env is not set", c.PasswordEnv)
+		}
+		c.Password = val
+		return c, nil
+	}
+	if c.AskPass {
+		if c.PromptPassword == nil {
+			return c, errors.New("interactive password prompt is unavailable")
+		}
+		val, err := c.PromptPassword("Password: ")
+		if err != nil {
+			return c, fmt.Errorf("read password: %w", err)
+		}
+		c.Password = val
+		return c, nil
+	}
+	return c, nil
+}
+
+// Validate checks every constraint and returns all violations joined with errors.Join.
+func (c Config) Validate() error {
+	var errs []error
+	errs = append(errs, c.validateCoreFields()...)
+	errs = append(errs, c.validateCredentialsAndProxy()...)
+	if slices.Contains(ValidAuthModes, c.Auth) {
+		errs = append(errs, c.validateAuthFlags()...)
+	}
+	errs = append(errs, c.validateCommandFlags()...)
+	return errors.Join(errs...)
+}
+
+func (c Config) validateCoreFields() []error {
+	var errs []error
+	if strings.TrimSpace(c.Host) == "" {
+		errs = append(errs, errors.New("--host is required"))
+	}
+	if c.Port < 0 || c.Port > 65535 {
+		errs = append(errs, fmt.Errorf("--port must be between 0 and 65535, got %d", c.Port))
+	}
+	if c.RequireHTTPS && !c.HTTPS {
+		errs = append(errs, errors.New("--require-https is enabled; pass --https"))
+	}
+	if !slices.Contains(ValidAuthModes, c.Auth) {
+		errs = append(errs, fmt.Errorf("unsupported --auth %q (valid: basic, ntlm, kerberos, credssp, cert)", c.Auth))
+	}
+	if !slices.Contains(ValidNTLMMinKeyBits, c.NTLMMinKeyBits) {
+		errs = append(errs, fmt.Errorf("--ntlm-min-key-bits must be one of 0, 40, 56, 128; got %d", c.NTLMMinKeyBits))
+	}
+	if c.CredSSPMinVersion < MinCredSSPVersion || c.CredSSPMinVersion > MaxCredSSPVersion {
+		errs = append(errs, fmt.Errorf("--credssp-min-version must be between %d and %d; got %d", MinCredSSPVersion, MaxCredSSPVersion, c.CredSSPMinVersion))
+	}
+	if !slices.Contains(ValidTLSMinVersions, c.TLSMinVersion) {
+		errs = append(errs, fmt.Errorf("--tls-min-version must be 1.2 or 1.3; got %q", c.TLSMinVersion))
+	}
+	if c.Timeout < 0 {
+		errs = append(errs, fmt.Errorf("--timeout must be non-negative, got %s", c.Timeout))
+	}
+	if c.CmdTimeout < 0 {
+		errs = append(errs, fmt.Errorf("--cmd-timeout must be non-negative, got %s", c.CmdTimeout))
+	}
+	if strings.TrimSpace(c.OpTimeout) == "" {
+		errs = append(errs, errors.New("--op-timeout must not be empty"))
+	} else if _, err := ParseISO8601Duration(c.OpTimeout); err != nil {
+		errs = append(errs, fmt.Errorf("--op-timeout %w", err))
+	}
+	if strings.TrimSpace(c.Locale) == "" {
+		errs = append(errs, errors.New("--locale must not be empty"))
+	}
+	if c.EnvelopeSize < MinEnvelopeSize {
+		errs = append(errs, fmt.Errorf("--envelope-size must be at least %d bytes, got %d", MinEnvelopeSize, c.EnvelopeSize))
+	}
+	if c.Retries < 0 || c.Retries > MaxRetries {
+		errs = append(errs, fmt.Errorf("--retries must be between 0 and %d, got %d", MaxRetries, c.Retries))
+	}
+	return errs
+}
+
+func (c Config) validateCredentialsAndProxy() []error {
+	var errs []error
+	pwSources := 0
+	// Allow --password-env WINRM_PASSWORD even when WINRM_PASSWORD is already set in env.
+	envPw := c.EnvPasswordSet && strings.TrimSpace(c.PasswordEnv) != "WINRM_PASSWORD"
+	for _, set := range []bool{c.PasswordSet, envPw, c.PasswordEnv != "", c.AskPass} {
+		if set {
+			pwSources++
+		}
+	}
+	if pwSources > 1 {
+		errs = append(errs, errors.New("--password, --password-env, --ask-pass, and WINRM_PASSWORD are mutually exclusive"))
+	}
+	if (c.ClientCert == "") != (c.ClientKey == "") {
+		errs = append(errs, errors.New("--client-cert and --client-key must be provided together"))
+	}
+	if c.Proxy != "" && c.SOCKS5 != "" {
+		errs = append(errs, errors.New("--proxy and --socks5 are mutually exclusive"))
+	}
+	if c.Proxy != "" {
+		u, err := url.Parse(c.Proxy)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("invalid --proxy URL %q (expected http://host:port or https://host:port)", c.Proxy))
+		}
+	}
+	if c.SOCKS5 != "" {
+		host, portStr, err := net.SplitHostPort(c.SOCKS5)
+		if err != nil || host == "" {
+			errs = append(errs, fmt.Errorf("invalid --socks5 address %q (expected host:port)", c.SOCKS5))
+		} else if p, perr := strconv.Atoi(portStr); perr != nil || p < 1 || p > 65535 {
+			errs = append(errs, fmt.Errorf("invalid --socks5 port %q in %q (expected 1-65535)", portStr, c.SOCKS5))
+		}
+	}
+	errs = append(errs, c.validateScriptPin()...)
+	return errs
+}
+
+func (c Config) validateScriptPin() []error {
+	if c.ScriptSHA256 == "" {
+		return nil
+	}
+	want := strings.TrimSpace(c.ScriptSHA256)
+	if len(want) != 64 {
+		return []error{fmt.Errorf("invalid --script-sha256 length %d (expected 64 hex chars)", len(want))}
+	}
+	if _, err := hex.DecodeString(want); err != nil {
+		return []error{fmt.Errorf("invalid --script-sha256 %q: must be hexadecimal", c.ScriptSHA256)}
+	}
+	return nil
+}
+
+func (c Config) validateCommandFlags() []error {
+	var errs []error
+	if c.RequireCommand {
+		if c.PSFile != "" {
+			if strings.TrimSpace(c.Command) != "" || len(c.Args) > 0 {
+				errs = append(errs, errors.New("--ps-file cannot be combined with positional command arguments"))
+			}
+			if c.PowerShell {
+				errs = append(errs, errors.New("--ps-file already implies PowerShell; do not combine with --powershell"))
+			}
+		} else {
+			if strings.TrimSpace(c.Command) == "" {
+				errs = append(errs, errors.New("a command argument or --ps-file is required"))
+			}
+			if c.PowerShell && len(c.Args) > 0 {
+				errs = append(errs, errors.New("trailing command arguments are not allowed with --powershell; pass the full script as a single argument"))
+			}
+		}
+	}
+	if c.RequireCommand && c.PSFile == "" && (c.isSet("script-root") || c.isSet("script-sha256")) {
+		errs = append(errs, errors.New("--script-root and --script-sha256 require --ps-file"))
+	}
+	return errs
+}
+
+func (c Config) validateAuthFlags() []error {
+	var errs []error
+	errs = append(errs, c.validateAuthScope()...)
+	errs = append(errs, c.validateProxySupport()...)
+	errs = append(errs, c.validateAuthMode()...)
+	return errs
+}
+
+func (c Config) validateAuthScope() []error {
+	var errs []error
+	if c.isSet("ntlm-min-key-bits") && c.Auth != AuthCredSSP && (c.Auth != AuthNTLM || !c.Encrypt) {
+		errs = append(errs, errors.New("--ntlm-min-key-bits only applies to --auth ntlm --encrypt or --auth credssp"))
+	}
+	if c.isSet("credssp-min-version") && c.Auth != AuthCredSSP {
+		errs = append(errs, errors.New("--credssp-min-version only applies to --auth credssp"))
+	}
+	if c.Auth != AuthKerberos {
+		for _, name := range []string{"realm", "ccache", "krb-conf", "spn"} {
+			if c.isSet(name) {
+				errs = append(errs, fmt.Errorf("--%s only applies to --auth kerberos", name))
+			}
+		}
+	}
+	return errs
+}
+
+func (c Config) validateProxySupport() []error {
+	var errs []error
+	if c.SOCKS5 != "" && (c.Auth == AuthKerberos || (c.Auth == AuthNTLM && c.Encrypt)) {
+		errs = append(errs, fmt.Errorf("--socks5 is not supported with --auth %s (encrypt=%v): upstream winrm library lacks a dialer constructor", c.Auth, c.Encrypt))
+	}
+	if c.Proxy != "" && (c.Auth == AuthKerberos || c.Auth == AuthCert || (c.Auth == AuthNTLM && c.Encrypt)) {
+		errs = append(errs, fmt.Errorf("--proxy is not supported with --auth %s (encrypt=%v): upstream winrm library lacks a proxy constructor", c.Auth, c.Encrypt))
+	}
+	return errs
+}
+
+func (c Config) validateAuthMode() []error {
+	var errs []error
+	switch c.Auth {
+	case AuthBasic:
+		if c.Encrypt {
+			errs = append(errs, errors.New("--encrypt is not supported with --auth basic (use --https)"))
+		}
+	case AuthCert:
+		if c.Encrypt {
+			errs = append(errs, errors.New("--encrypt is not supported with --auth cert (use --https)"))
+		}
+		if !c.HTTPS {
+			errs = append(errs, errors.New("--auth cert requires --https"))
+		}
+		if c.ClientCert == "" || c.ClientKey == "" {
+			errs = append(errs, errors.New("--auth cert requires both --client-cert and --client-key"))
+		}
+	case AuthCredSSP:
+		if c.Encrypt {
+			errs = append(errs, errors.New("--encrypt is not supported with --auth credssp (CredSSP always encrypts via its TLS tunnel)"))
+		}
+	case AuthKerberos:
+		if c.CCache != "" && (c.PasswordSet || c.EnvPasswordSet || c.PasswordEnv != "" || c.AskPass) {
+			errs = append(errs, errors.New("--ccache is mutually exclusive with --password/--password-env/--ask-pass/WINRM_PASSWORD"))
+		}
+		if c.EffectiveCCache() == "" && strings.TrimSpace(c.Realm) == "" {
+			errs = append(errs, errors.New("--auth kerberos without --ccache or KRB5CCNAME requires --realm"))
+		}
+		if strings.TrimSpace(c.KrbConf) == "" {
+			errs = append(errs, errors.New("--krb-conf must not be empty for --auth kerberos"))
+		}
+	}
+	return errs
+}
+
+// Warnings returns non-fatal security or operational warnings for stderr.
+func (c Config) Warnings() []string {
+	var warnings []string
+
+	if c.PasswordSet {
+		warnings = append(warnings, "passing --password on the command line exposes secrets in process listings; prefer --password-env or --ask-pass")
+	}
+	if c.Insecure {
+		warnings = append(warnings, "TLS certificate verification is disabled (--insecure)")
+	}
+	if c.Auth == AuthKerberos && c.SPN == "" && c.IsIPHost() {
+		warnings = append(warnings, fmt.Sprintf("Kerberos target %q is an IP literal without explicit --spn; AD ticket lookup usually requires a hostname SPN", c.Host))
+	}
+	if c.Auth == AuthCredSSP && c.CredSSPMinVersion < DefaultCredSSPMinVersion {
+		warnings = append(warnings, fmt.Sprintf("CredSSP minimum version %d is below %d and allows pre-CVE-2018-0886 downgrade", c.CredSSPMinVersion, DefaultCredSSPMinVersion))
+	}
+	if !c.HTTPS && !c.Encrypt && c.Auth != AuthCredSSP {
+		warnings = append(warnings, "transport is unencrypted HTTP; use --https or --encrypt (for ntlm/kerberos)")
+	}
+	if c.Retries > 0 && c.RequireCommand {
+		warnings = append(warnings, fmt.Sprintf("retries (%d) enabled on exec; only safe for idempotent commands", c.Retries))
+	}
+
+	return warnings
+}

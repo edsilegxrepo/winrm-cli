@@ -1,0 +1,69 @@
+package transport
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/masterzen/winrm"
+	"github.com/edsilegxrepo/winrm-cli/internal/config"
+)
+
+func TestClassifyError(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		wantCode  int
+		wantLabel string
+	}{
+		{"nil", nil, config.ExitOK, "ok"},
+		{"deadline", context.DeadlineExceeded, config.ExitTimeout, "timeout"},
+		{"canceled", context.Canceled, config.ExitTimeout, "timeout"},
+		{"wsman fault", &winrm.ExecuteCommandError{}, config.ExitWSManFault, "wsman_fault"},
+		{"tls x509", x509.UnknownAuthorityError{}, config.ExitTLS, "tls"},
+		{"tls string", errors.New("tls: handshake failure"), config.ExitTLS, "tls"},
+		{"integrity", errors.New("SHA-256 verification failed"), config.ExitIntegrity, "integrity"},
+		{"auth 401", errors.New("ntlm negotiation returned HTTP 401"), config.ExitAuth, "auth"},
+		{"auth krb5", errors.New("invalid krb5.conf"), config.ExitAuth, "auth"},
+		{"credssp network timeout", errors.New("credssp dial tcp: i/o timeout"), config.ExitNetwork, "network"},
+		{"network dns", &net.DNSError{Err: "no such host", Name: "bad.invalid"}, config.ExitNetwork, "network"},
+		{"network refused", errors.New("dial tcp: connection refused"), config.ExitNetwork, "network"},
+		{"local io", os.ErrPermission, config.ExitLocalIO, "local_io"},
+		{"fallback", errors.New("something unexpected"), config.ExitRuntime, "runtime"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, label := ClassifyError(tc.err)
+			if code != tc.wantCode || label != tc.wantLabel {
+				t.Fatalf("ClassifyError(%v) = (%d, %q), want (%d, %q)", tc.err, code, label, tc.wantCode, tc.wantLabel)
+			}
+		})
+	}
+}
+
+func TestRedactSecrets(t *testing.T) {
+	msg := `Post "http://alice:S3cret!@proxy.internal:8080": auth failed with S3cret! and S3cret%21`
+	got := RedactSecrets(msg, "http://alice:S3cret!@proxy.internal:8080")
+	if strings.Contains(got, "S3cret!") || strings.Contains(got, "S3cret%21") || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("secret not redacted: %q", got)
+	}
+}
+
+func TestDoWithRetryShiftGuard(t *testing.T) {
+	// Ensure large attempt counts cannot shift-overflow into a zero delay.
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	err := DoWithRetry(ctx, 100, 10*time.Millisecond, nil, "overflow_guard", func() error {
+		return io.ErrUnexpectedEOF
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+}
