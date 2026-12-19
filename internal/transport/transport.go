@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/masterzen/winrm"
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/masterzen/winrm"
 	"golang.org/x/net/proxy"
 )
 

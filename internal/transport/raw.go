@@ -7,8 +7,8 @@ import (
 	"net/url"
 	"strconv"
 
-	"github.com/masterzen/winrm"
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/masterzen/winrm"
 )
 
 // RawClient issues synchronous WS-Man SOAP RPCs on a single winrm.Transporter.

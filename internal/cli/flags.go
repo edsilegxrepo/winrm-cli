@@ -11,9 +11,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/masterzen/winrm"
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
+	"github.com/masterzen/winrm"
 )
 
 func registerCommonFlags(fs *flag.FlagSet, cfg *config.Config, authStr *string) {

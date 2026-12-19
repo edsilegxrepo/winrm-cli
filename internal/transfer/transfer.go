@@ -19,9 +19,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/masterzen/winrm"
 	"github.com/edsilegxrepo/winrm-cli/internal/fsutil"
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
+	"github.com/masterzen/winrm"
 )
 
 const (

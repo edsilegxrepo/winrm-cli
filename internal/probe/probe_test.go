@@ -260,15 +260,15 @@ func makeSelfSignedTLSCert(t *testing.T, notAfter time.Time, ip net.IP) (tls.Cer
 		t.Fatalf("generate key: %v", err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "winrm-test"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     notAfter,
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "winrm-test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		IsCA:         true,
-		IPAddresses:  []net.IP{ip},
+		IsCA:                  true,
+		IPAddresses:           []net.IP{ip},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -355,16 +355,16 @@ func writeExpiredCCacheV4(t *testing.T, path string) {
 	_ = binary.Write(&buf, binary.BigEndian, uint32(1))  // key length
 	buf.WriteByte(0x01)                                  // key byte
 	past := uint32(time.Now().Add(-2 * time.Hour).Unix())
-	_ = binary.Write(&buf, binary.BigEndian, past)       // authTime
-	_ = binary.Write(&buf, binary.BigEndian, past)       // startTime
-	_ = binary.Write(&buf, binary.BigEndian, past)       // endTime (expired)
-	_ = binary.Write(&buf, binary.BigEndian, past)       // renewTill
-	buf.WriteByte(0x00)                                  // isSKey
-	buf.Write([]byte{0, 0, 0, 0})                        // ticketFlags
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))  // addresses
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))  // authdata
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))  // ticket
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))  // secondTicket
+	_ = binary.Write(&buf, binary.BigEndian, past)      // authTime
+	_ = binary.Write(&buf, binary.BigEndian, past)      // startTime
+	_ = binary.Write(&buf, binary.BigEndian, past)      // endTime (expired)
+	_ = binary.Write(&buf, binary.BigEndian, past)      // renewTill
+	buf.WriteByte(0x00)                                 // isSKey
+	buf.Write([]byte{0, 0, 0, 0})                       // ticketFlags
+	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // addresses
+	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // authdata
+	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // ticket
+	_ = binary.Write(&buf, binary.BigEndian, uint32(0)) // secondTicket
 	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
 		t.Fatalf("write ccache: %v", err)
 	}

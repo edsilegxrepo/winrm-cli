@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/masterzen/winrm"
 	"github.com/edsilegxrepo/winrm-cli/internal/certgen"
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/masterzen/winrm"
 )
 
 func TestBuildDecoratorDispatch(t *testing.T) {

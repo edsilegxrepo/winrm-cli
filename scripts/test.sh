@@ -21,29 +21,29 @@ COV_FILE="$(mktemp)"
 trap 'rm -f "$COV_FILE"' EXIT
 
 find_tool() {
-    local name="$1"
-    if command -v "$name" >/dev/null 2>&1; then
-        command -v "$name"
-    elif [[ -x "/u01/tools/$name" ]]; then
-        printf '/u01/tools/%s\n' "$name"
-    fi
+  local name="$1"
+  if command -v "$name" > /dev/null 2>&1; then
+    command -v "$name"
+  elif [[ -x "/u01/tools/$name" ]]; then
+    printf '/u01/tools/%s\n' "$name"
+  fi
 }
 
 run_linter() {
-    local name="$1"
-    shift
-    local bin
-    bin="$(find_tool "$name" || true)"
-    if [[ -z "$bin" ]]; then
-        if [[ "$REQUIRE_LINT" == "1" ]]; then
-            echo "error: required linter '$name' not found in PATH or /u01/tools" >&2
-            return 1
-        fi
-        printf '==> [SKIP] %s (not installed)\n' "$name"
-        return 0
+  local name="$1"
+  shift
+  local bin
+  bin="$(find_tool "$name" || true)"
+  if [[ -z "$bin" ]]; then
+    if [[ "$REQUIRE_LINT" == "1" ]]; then
+      echo "error: required linter '$name' not found in PATH or /u01/tools" >&2
+      return 1
     fi
-    printf '==> [LINT] %s\n' "$name"
-    "$bin" "$@"
+    printf '==> [SKIP] %s (not installed)\n' "$name"
+    return 0
+  fi
+  printf '==> [LINT] %s\n' "$name"
+  "$bin" "$@"
 }
 
 printf '==> [VET ] linux & windows\n'
@@ -52,9 +52,9 @@ GOOS=windows go vet ./...
 
 TEST_FLAGS=(-trimpath -buildvcs=false -coverprofile="$COV_FILE")
 if [[ "$(go env CGO_ENABLED)" == "1" ]]; then
-    TEST_FLAGS=(-race "${TEST_FLAGS[@]}")
+  TEST_FLAGS=(-race "${TEST_FLAGS[@]}")
 else
-    printf '==> [WARN] CGO_ENABLED=0; running tests without -race\n'
+  printf '==> [WARN] CGO_ENABLED=0; running tests without -race\n'
 fi
 
 printf '==> [TEST] go test %s ./...\n' "${TEST_FLAGS[*]}"
@@ -65,8 +65,8 @@ printf '%s\n' "$COV_OUTPUT"
 TOTAL_PCT="$(printf '%s\n' "$COV_OUTPUT" | awk '/^total:/ {gsub("%","",$3); print $3}')"
 printf '==> [COV ] total=%s%% (target>=%s%%)\n' "$TOTAL_PCT" "$MIN_COVERAGE"
 awk -v got="$TOTAL_PCT" -v min="$MIN_COVERAGE" 'BEGIN { exit !(got + 0 >= min + 0) }' || {
-    echo "error: total coverage ${TOTAL_PCT}% is below target ${MIN_COVERAGE}%" >&2
-    exit 1
+  echo "error: total coverage ${TOTAL_PCT}% is below target ${MIN_COVERAGE}%" >&2
+  exit 1
 }
 
 run_linter golangci-lint run ./...
@@ -76,9 +76,9 @@ run_linter nilness ./...
 run_linter shellcheck scripts/*.sh
 
 if [[ "$RUN_E2E" == "1" ]]; then
-    printf '==> [E2E ] running scripts/e2e_winrm.sh\n'
-    if [[ ! -x "$REPO_ROOT/bin/winrm-cli" ]]; then
-        make build
-    fi
-    CREDSSP_INSECURE="${CREDSSP_INSECURE:-1}" bash "$REPO_ROOT/scripts/e2e_winrm.sh"
+  printf '==> [E2E ] running scripts/e2e_winrm.sh\n'
+  if [[ ! -x "$REPO_ROOT/bin/winrm-cli" ]]; then
+    make build
+  fi
+  CREDSSP_INSECURE="${CREDSSP_INSECURE:-1}" bash "$REPO_ROOT/scripts/e2e_winrm.sh"
 fi

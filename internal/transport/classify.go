@@ -11,8 +11,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/masterzen/winrm"
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/masterzen/winrm"
 )
 
 // ClassifyError maps an error to a granular exit code and stable error_code string.

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 #Requires -PSEdition Desktop
 #Requires -RunAsAdministrator
 <#
@@ -275,12 +275,12 @@ foreach ($stale in $staleCerts) {
 # Enable TLS client certificate negotiation on port 5986 for --auth cert
 Write-Host '==> Enabling client certificate negotiation on HTTP.sys (port 5986)' -ForegroundColor Cyan
 $sslInfo = netsh http show sslcert ipport=0.0.0.0:5986
-$hashMatch  = $sslInfo | Select-String 'Certificate Hash\s*:\s*(\S+)'
+$hashMatch = $sslInfo | Select-String 'Certificate Hash\s*:\s*(\S+)'
 $appIdMatch = $sslInfo | Select-String 'Application ID\s*:\s*(\S+)'
 if ($null -eq $hashMatch -or $hashMatch.Matches.Count -eq 0 -or $null -eq $appIdMatch -or $appIdMatch.Matches.Count -eq 0) {
     throw 'Could not read Certificate Hash / Application ID for 0.0.0.0:5986 from netsh http show sslcert.'
 }
-$sslHash  = $hashMatch.Matches[0].Groups[1].Value
+$sslHash = $hashMatch.Matches[0].Groups[1].Value
 $sslAppId = $appIdMatch.Matches[0].Groups[1].Value
 netsh http update sslcert ipport=0.0.0.0:5986 certhash=$sslHash appid=$sslAppId clientcertnegotiation=enable | Out-Null
 if ($LASTEXITCODE -ne 0) {
@@ -306,7 +306,7 @@ foreach ($rule in $builtInHttp) {
 
 $rules = @(
     @{ Name = 'WinRM HTTPS Test'; Port = 5986 },
-    @{ Name = 'WinRM HTTP Test';  Port = 5985 }
+    @{ Name = 'WinRM HTTP Test'; Port = 5985 }
 )
 foreach ($r in $rules) {
     Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
@@ -331,7 +331,7 @@ if (-not [string]::IsNullOrWhiteSpace($ClientCertPath)) {
     $probeCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($resolvedClientCert)
     try {
         $upn = $probeCert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::UpnName, $false)
-        $cn  = $probeCert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+        $cn = $probeCert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
         $mappingSubject = if (-not [string]::IsNullOrWhiteSpace($upn)) { $upn } else { $cn }
         if ([string]::IsNullOrWhiteSpace($mappingSubject)) {
             throw "Could not determine UPN or CN subject from client certificate '$resolvedClientCert'."
@@ -384,8 +384,8 @@ Get-NetFirewallRule |
         $addr = (Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_).RemoteAddress -join ', '
         $port = (Get-NetFirewallPortFilter -AssociatedNetFirewallRule $_).LocalPort -join ', '
         [PSCustomObject]@{
-            DisplayName   = $_.DisplayName
-            LocalPort     = $port
+            DisplayName = $_.DisplayName
+            LocalPort = $port
             RemoteAddress = $addr
         }
     } | Format-Table -AutoSize

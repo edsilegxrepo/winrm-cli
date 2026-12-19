@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/masterzen/winrm"
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/masterzen/winrm"
 )
 
 func TestClassifyError(t *testing.T) {

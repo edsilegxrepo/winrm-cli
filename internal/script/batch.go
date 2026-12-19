@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/masterzen/winrm"
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
+	"github.com/masterzen/winrm"
 )
 
 const (
