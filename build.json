@@ -1,0 +1,23 @@
+{
+  "name": "winrm-cli",
+  "version": "2.0.0",
+  "release": "10",
+  "channel": "xg",
+  "entrypoint": "./cmd/winrm-cli",
+  "version_pkg": "main.version",
+  "build_pkg": "",
+  "summary": "WinRM/WinRS CLI client for secure remote management",
+  "description": "CLI client for executing remote commands, diagnostics, sanitized batch scripts, and file transfers over WinRM/WinRS with Basic, NTLM, Kerberos, CredSSP, and cert auth.",
+  "maintainer": "MIS Center <support@criticalsys.net>",
+  "license": "Apache 2.0",
+  "url": "https://github.com/edsilegxrepo/winrm-cli",
+  "group": "Applications/System",
+  "section": "admin",
+  "priority": "optional",
+  "install_path": "/usr/bin",
+  "cgo": false,
+  "history": [
+    "* Fri Dec 18 2026 MIS Center <support@criticalsys.net> - <version>-<release>",
+    "- Packaged to new code release"
+  ]
+}
