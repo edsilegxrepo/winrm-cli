@@ -1,3 +1,12 @@
+// Test strategy for file.go:
+//   - Verifies hardened JSON config loading (mode/ACL checks, symlink rejection, unknown field
+//     rejection including plaintext "password", trailing content rejection), ApplyFile/ApplyEnv
+//     precedence, and WINRM_PASSWORD whitespace preservation and conflict rules.
+//   - Isolation: uses testutil.MakePrivateTempDir and injected Config.EnvLookup stubs.
+//   - Edge cases: trailing garbage tokens, WINRM_PASSWORD suppressing KRB5CCNAME, and conflicts
+//     with password_env, --ask-pass, --password, and --ccache.
+//   - Platform notes: on Windows, grants a Users read ACE to trigger NTFS ACL rejection and
+//     skips symlink assertions when SeCreateSymbolicLinkPrivilege is unavailable.
 package config
 
 import (
@@ -9,6 +18,8 @@ import (
 
 	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
+
+// --- Hardened Loading, Layering, and WINRM_PASSWORD Rules ---
 
 func TestLoadFileSecurityAndParsing(t *testing.T) {
 	dir := testutil.MakePrivateTempDir(t)

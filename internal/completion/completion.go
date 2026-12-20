@@ -1,9 +1,28 @@
+// Package completion provides embedded shell completion scripts for bash, zsh,
+// and fish covering all winrm-cli subcommands, common flags, and enum values.
+//
+// Objectives:
+//   - Keep completion generation zero-dependency and offline by storing static
+//     shell templates directly in the binary.
+//
+// Core components:
+//   - Generate: normalizes the shell name and returns the matching script.
+//   - bashScript / zshScript / fishScript: shell-specific completion definitions
+//     verified against registered CLI flags by internal/cli parity tests.
+//
+// Data flow:
+//
+//	shell name (bash|zsh|fish)
+//	  -> Generate normalizes (TrimSpace + ToLower)
+//	  -> returns embedded script string or error for unsupported shells.
 package completion
 
 import (
 	"fmt"
 	"strings"
 )
+
+// --- Public API ---
 
 // Generate returns a shell completion script for bash, zsh, or fish.
 func Generate(shell string) (string, error) {
@@ -19,6 +38,9 @@ func Generate(shell string) (string, error) {
 	}
 }
 
+// --- Embedded Shell Templates ---
+
+// bashScript defines programmable completion for bash via `complete -F`.
 const bashScript = `_winrm_cli_completions() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -93,6 +115,7 @@ const bashScript = `_winrm_cli_completions() {
 complete -F _winrm_cli_completions winrm-cli
 `
 
+// zshScript defines zsh completion functions using `_arguments` and `_describe`.
 const zshScript = `#compdef winrm-cli
 
 _winrm_cli() {
@@ -215,6 +238,7 @@ _winrm_cli() {
 _winrm_cli "$@"
 `
 
+// fishScript defines fish completions scoped with `__fish_seen_subcommand_from`.
 const fishScript = `# Fish completions for winrm-cli
 complete -c winrm-cli -f
 

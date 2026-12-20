@@ -1,3 +1,13 @@
+// Test strategy for transfer edge cases and error-handling paths.
+//
+// Verifies remoteErrMessage stderr/stdout fallback, parseRemoteMeta validation,
+// surfacing remote PowerShell exit 3 stderr when raw Send fails early, the
+// < 1 MiB single-shell fast path with Concurrency > 1, openVerifiedLocalSource
+// and hashFileSHA256 guards, remote Signal on download consumer abort, WS-Man
+// OperationTimeout polling loop, and immediate abort on context cancellation.
+// Uses targeted in-process httptest.Server WS-Man mocks and t.TempDir().
+//
+// Platform note: symlink rejection in openVerifiedLocalSource is skipped on Windows.
 package transfer
 
 import (
@@ -23,6 +33,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 )
+
+// --- Error Formatting & Metadata Parsing Tests ---
 
 func TestRemoteErrMessageAndParseRemoteMeta(t *testing.T) {
 	if got := remoteErrMessage(3, "dest exists\n", "ignored").Error(); !strings.Contains(got, "exited 3: dest exists") {
@@ -50,6 +62,8 @@ func TestRemoteErrMessageAndParseRemoteMeta(t *testing.T) {
 		}
 	}
 }
+
+// --- Raw Upload Early Exit Tests ---
 
 func TestStreamUploadRawEarlyExitAndCancel(t *testing.T) {
 	dir := t.TempDir()
@@ -110,6 +124,8 @@ func TestStreamUploadRawEarlyExitAndCancel(t *testing.T) {
 	}
 	_ = signaled
 }
+
+// --- Single-Shell Fast Path & Local Source Guard Tests ---
 
 func TestDownloadSmallSingleShellAndParallelHandoff(t *testing.T) {
 	dir := t.TempDir()
@@ -182,6 +198,8 @@ func TestDownloadSmallSingleShellAndParallelHandoff(t *testing.T) {
 	}
 }
 
+// --- Download Abort & Signal Tests ---
+
 func TestStreamDownloadAbortSignalsRemote(t *testing.T) {
 	dir := t.TempDir()
 	var (
@@ -238,6 +256,8 @@ func TestStreamDownloadAbortSignalsRemote(t *testing.T) {
 		t.Fatal("expected rc.Signal to be called when download consumer aborts")
 	}
 }
+
+// --- Context Cancellation & OperationTimeout Tests ---
 
 func TestStreamUploadRawContextCancelAndOpTimeout(t *testing.T) {
 	dir := t.TempDir()

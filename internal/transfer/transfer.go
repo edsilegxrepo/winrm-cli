@@ -1,3 +1,24 @@
+// Package transfer implements integrity-verified, streaming file uploads and
+// downloads over WinRM/WS-Man PowerShell sessions.
+//
+// Core components:
+//   - Upload / Download: public entry points that confine local paths inside
+//     Options.LocalRoot, enforce size limits, validate remote paths, and commit
+//     destinations atomically only after SHA-256 verification succeeds.
+//   - RawClient and winrm.Client adapters: stream raw binary bytes inside a
+//     single persistent shell (single WS-Man Base64 encoding pass).
+//   - Parallel range downloader (parallel.go): splits downloads at or above
+//     minParallelDownloadBytes across concurrent RawClient range workers.
+//
+// Data flow:
+//   - Upload hashes the verified local file first, opens a remote temp file
+//     with FileMode::CreateNew, streams raw chunks over stdin, verifies remote
+//     SHA-256 inside the same PowerShell session, and moves the temp file into
+//     place (cleaning it up on any failure).
+//   - Download emits a bounded ASCII "<size> <sha256>\n" header followed by raw
+//     bytes over stdout (or range slices for large files), streams into a 0600
+//     scoped temp file, verifies SHA-256 in constant time, and renames
+//     atomically into the destination.
 package transfer
 
 import (
@@ -23,6 +44,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 	"github.com/masterzen/winrm"
 )
+
+// --- Constants & Dynamic Chunk Sizing ---
 
 const (
 	// DefaultMaxTransferMB is the default max file size for streaming PowerShell transfers.
@@ -51,9 +74,12 @@ func ChunkSizeForEnvelope(envelopeSize int) int {
 	if budget <= MinRawChunkBytes*2 {
 		return MinRawChunkBytes
 	}
+	// Multiply by 3/4 to invert Base64's 4/3 expansion, then align down to 1 KiB.
 	chunk := (budget * 3 / 4 / 1024) * 1024
 	return min(max(chunk, MinRawChunkBytes), MaxRawChunkBytes)
 }
+
+// --- Public Types & Option Validation ---
 
 // ProgressFunc receives transfer progress updates (transferred bytes, total bytes).
 type ProgressFunc func(done, total int64)
@@ -95,6 +121,7 @@ func ValidateMaxTransferMB(mb int) error {
 	return nil
 }
 
+// maxBytes validates MaxTransferMB and converts the effective limit (in MiB) to bytes.
 func (o Options) maxBytes() (int64, error) {
 	if err := ValidateMaxTransferMB(o.MaxTransferMB); err != nil {
 		return 0, err
@@ -126,6 +153,9 @@ func psUTF8Literal(s string) string {
 	return fmt.Sprintf("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('%s'))", b64)
 }
 
+// --- Shared Shell Helpers ---
+
+// openShellWithRetry opens a winrm.Shell with transient-error retries and backoff.
 func openShellWithRetry(ctx context.Context, client *winrm.Client, retries int, logger *slog.Logger) (*winrm.Shell, error) {
 	var shell *winrm.Shell
 	err := transport.DoWithRetry(ctx, retries, 250*time.Millisecond, logger, "transfer_create_shell", func() error {
@@ -138,6 +168,8 @@ func openShellWithRetry(ctx context.Context, client *winrm.Client, retries int, 
 	}
 	return shell, nil
 }
+
+// --- Upload Pipeline ---
 
 // Upload transfers a local regular file (confined inside opts.LocalRoot) to remotePath
 // as raw binary bytes over a single persistent PowerShell stdin stream (single WS-Man Base64),
@@ -176,6 +208,8 @@ func Upload(ctx context.Context, client *winrm.Client, localPath, remotePath str
 	chunkSize := ChunkSizeForEnvelope(opts.EnvelopeSize)
 	pathExpr := psUTF8Literal(remotePath)
 
+	// Dispatch to the direct RawClient path when available so sends stay synchronous
+	// with full HTTP status visibility; otherwise fall back to the winrm.Client shell path.
 	if opts.RawClient != nil {
 		err = uploadWithRawClient(ctx, opts.RawClient, f, pathExpr, remotePath, localPath, localSHA, expectedSize, maxBytes, chunkSize, opts)
 	} else {
@@ -200,6 +234,8 @@ func Upload(ctx context.Context, client *winrm.Client, localPath, remotePath str
 	}, nil
 }
 
+// uploadWithShellClient executes Upload over a winrm.Shell, retrying transient
+// failures and io.ErrShortWrite (which upstream winrm can emit when Send fails).
 func uploadWithShellClient(ctx context.Context, client *winrm.Client, f *os.File, pathExpr, remotePath, localPath, localSHA string, expectedSize, maxBytes int64, chunkSize int, opts Options) error {
 	shell, err := openShellWithRetry(ctx, client, opts.Retries, opts.Logger)
 	if err != nil {
@@ -215,6 +251,7 @@ func uploadWithShellClient(ctx context.Context, client *winrm.Client, f *os.File
 		return transport.IsTransientError(rerr) || errors.Is(rerr, io.ErrShortWrite)
 	}
 	return transport.DoWithRetryIf(ctx, opts.Retries, 250*time.Millisecond, opts.Logger, "transfer_upload_stream", retryable, func() error {
+		// Rewind the local source and generate a fresh temp suffix on every attempt.
 		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
 			return fmt.Errorf("rewind local file %q: %w", localPath, serr)
 		}
@@ -227,6 +264,7 @@ func uploadWithShellClient(ctx context.Context, client *winrm.Client, f *os.File
 	})
 }
 
+// remoteErrMessage formats a non-zero remote exit code using stderr, falling back to stdout.
 func remoteErrMessage(exitCode int, stderr, stdout string) error {
 	msg := strings.TrimSpace(stderr)
 	if msg == "" {
@@ -235,6 +273,7 @@ func remoteErrMessage(exitCode int, stderr, stdout string) error {
 	return fmt.Errorf("remote PowerShell exited %d: %s", exitCode, msg)
 }
 
+// uploadWithRawClient executes Upload over a RawClient shell with transient retries.
 func uploadWithRawClient(ctx context.Context, rc *transport.RawClient, f *os.File, pathExpr, remotePath, localPath, localSHA string, expectedSize, maxBytes int64, chunkSize int, opts Options) error {
 	shellID, err := openRawShellWithRetry(ctx, rc, opts, "transfer_create_shell")
 	if err != nil {
@@ -259,6 +298,11 @@ func uploadWithRawClient(ctx context.Context, rc *transport.RawClient, f *os.Fil
 	})
 }
 
+// buildUploadScript returns a PowerShell script that validates the destination
+// (exit 5 if directory, exit 3 if exists without force), streams stdin into a
+// CreateNew temp file, checks SHA-256, and atomically moves it into place
+// (removing the temp file and exiting 7 on any error). Both paths are passed as
+// Base64 UTF-8 expressions from psUTF8Literal to prevent quote injection.
 func buildUploadScript(pathExpr, tmpExpr, expectedSHA string, force bool) string {
 	return fmt.Sprintf(
 		"$ErrorActionPreference='Stop';$p=%s;$t=%s;"+
@@ -281,6 +325,8 @@ func buildUploadScript(pathExpr, tmpExpr, expectedSHA string, force bool) string
 	)
 }
 
+// streamUploadRawOnce runs a single upload attempt over RawClient, sending raw
+// stdin chunks synchronously with EOF signaling before polling Receive until done.
 func streamUploadRawOnce(ctx context.Context, rc *transport.RawClient, shellID, psScript string, f *os.File, expectedSize, maxBytes int64, chunkSize int, progress ProgressFunc) error {
 	encoded := winrm.Powershell(psScript)
 	if encoded == "" {
@@ -341,6 +387,7 @@ func streamUploadRawOnce(ctx context.Context, rc *transport.RawClient, shellID, 
 		_ = rc.Signal(shellID, cmdID)
 		return fmt.Errorf("local file changed during upload (expected %d bytes, read %d)", expectedSize, sent)
 	}
+	// File size may be an exact multiple of chunkSize (or 0 bytes), requiring an explicit empty EOF Send.
 	if !sentEOF {
 		if serr := rc.Send(shellID, cmdID, nil, true); serr != nil {
 			_ = rc.Signal(shellID, cmdID)
@@ -357,6 +404,7 @@ func streamUploadRawOnce(ctx context.Context, rc *transport.RawClient, shellID, 
 		}
 		done, exitCode, rerr := rc.Receive(shellID, cmdID, outBuf, errBuf)
 		if rerr != nil {
+			// WS-Man OperationTimeout is normal while waiting for PowerShell to hash and move the file.
 			if strings.Contains(rerr.Error(), "OperationTimeout") {
 				continue
 			}
@@ -371,6 +419,9 @@ func streamUploadRawOnce(ctx context.Context, rc *transport.RawClient, shellID, 
 	}
 }
 
+// streamUploadOnce runs a single upload attempt over a winrm.Shell by feeding
+// chunked file reads through an io.Pipe into transport.RunOnShellStdinStrict.
+// Producer errors close the pipe and cancel streamCtx so the shell call unwinds.
 func streamUploadOnce(ctx context.Context, shell *winrm.Shell, psScript string, f *os.File, expectedSize, maxBytes int64, chunkSize int, progress ProgressFunc) error {
 	encoded := winrm.Powershell(psScript)
 	if encoded == "" {
@@ -448,6 +499,8 @@ func streamUploadOnce(ctx context.Context, shell *winrm.Shell, psScript string, 
 	}
 	return nil
 }
+
+// --- Download Pipeline ---
 
 // Download fetches remotePath using a single persistent PowerShell process that emits a
 // one-line ASCII metadata header followed by raw binary bytes over stdout (single WS-Man Base64),
@@ -531,6 +584,9 @@ func Download(ctx context.Context, client *winrm.Client, remotePath, localPath s
 	}, nil
 }
 
+// buildDownloadScript returns a PowerShell script that validates the source file
+// (exit 4 if missing, exit 5 if over maxBytes), writes an ASCII "<len> <sha256>\n"
+// metadata line, and copies raw binary file bytes directly to stdout.
 func buildDownloadScript(pathExpr string, maxBytes int64) string {
 	return fmt.Sprintf(
 		"$ErrorActionPreference='Stop';$p=%s;"+
@@ -546,6 +602,8 @@ func buildDownloadScript(pathExpr string, maxBytes int64) string {
 	)
 }
 
+// downloadWithShellClient streams a remote file over a winrm.Shell into a 0600
+// scoped temp file, retrying transient errors before atomically renaming into place.
 func downloadWithShellClient(ctx context.Context, client *winrm.Client, root *os.Root, relPath, localPath, psScript string, maxBytes int64, opts Options) (int64, string, error) {
 	shell, err := openShellWithRetry(ctx, client, opts.Retries, opts.Logger)
 	if err != nil {
@@ -583,6 +641,8 @@ func downloadWithShellClient(ctx context.Context, client *winrm.Client, root *os
 	return written, localSHA, err
 }
 
+// downloadWithRawClient streams a remote file over a RawClient shell into a 0600
+// scoped temp file, logging poll efficiency stats and retrying transient errors.
 func downloadWithRawClient(ctx context.Context, rc *transport.RawClient, root *os.Root, relPath, localPath, psScript string, maxBytes, parallelThreshold int64, opts Options) (int64, string, error) {
 	shellID, err := openRawShellWithRetry(ctx, rc, opts, "transfer_create_shell")
 	if err != nil {
@@ -627,6 +687,8 @@ func downloadWithRawClient(ctx context.Context, rc *transport.RawClient, root *o
 	return written, localSHA, err
 }
 
+// streamDownloadOnce connects RunOnShell stdout to consumeDownloadStream via an
+// io.Pipe and cancels the shell immediately if metadata or data validation fails.
 func streamDownloadOnce(ctx context.Context, shell *winrm.Shell, psScript string, dst *os.File, maxBytes int64, progress ProgressFunc) (int64, string, error) {
 	encoded := winrm.Powershell(psScript)
 	if encoded == "" {
@@ -664,6 +726,8 @@ func streamDownloadOnce(ctx context.Context, shell *winrm.Shell, psScript string
 	return finalizeDownload(written, remoteSHA, localSHA, parseErr, runErr, code, errBuf.buf.String())
 }
 
+// streamDownloadRawOnce polls RawClient.Receive into consumeDownloadStream via an
+// io.Pipe, returning poll count and raw stdout byte count for debug telemetry.
 func streamDownloadRawOnce(ctx context.Context, rc *transport.RawClient, shellID, psScript string, dst *os.File, maxBytes, parallelThreshold int64, progress ProgressFunc) (int64, string, int, int64, error) {
 	encoded := winrm.Powershell(psScript)
 	if encoded == "" {
@@ -735,6 +799,8 @@ func streamDownloadRawOnce(ctx context.Context, rc *transport.RawClient, shellID
 	return w, sha, polls, totalOut, ferr
 }
 
+// finalizeDownload reconciles consumer and transport errors, checks remote exit
+// code and metadata presence, and verifies SHA-256 in constant time.
 func finalizeDownload(written int64, remoteSHA, localSHA string, parseErr, runErr error, exitCode int, stderrText string) (int64, string, error) {
 	if parseErr != nil {
 		return 0, "", parseErr
@@ -754,17 +820,24 @@ func finalizeDownload(written int64, remoteSHA, localSHA string, parseErr, runEr
 	return written, localSHA, nil
 }
 
+// countingWriter wraps an io.Writer to track total bytes successfully written.
 type countingWriter struct {
 	w io.Writer
 	n *int64
 }
 
+// Write forwards p to the underlying writer and adds the written byte count to n.
 func (c *countingWriter) Write(p []byte) (int, error) {
 	nw, err := c.w.Write(p)
 	*c.n += int64(nw)
 	return nw, err
 }
 
+// --- Stream Parsing & Integrity Verification ---
+
+// consumeDownloadStream parses the bounded ASCII metadata header, optionally
+// returns *errUseParallel when remoteSize >= parallelThreshold, and otherwise
+// streams the exact declared byte count to dst while computing its SHA-256.
 func consumeDownloadStream(r io.Reader, dst *os.File, maxBytes, parallelThreshold int64, progress ProgressFunc) (written, remoteSize int64, remoteSHA, localSHA string, err error) {
 	br := bufio.NewReaderSize(r, streamBufferBytes)
 	header, herr := readLineBounded(br, 4096)
@@ -836,6 +909,8 @@ func readLineBounded(br *bufio.Reader, maxBytes int) (string, error) {
 	}
 }
 
+// hashFileSHA256 rewinds f, hashes up to maxBytes+1 bytes, and verifies the hashed
+// length matches expectedSize and stays within maxBytes.
 func hashFileSHA256(f *os.File, expectedSize, maxBytes int64, displayPath string) (string, error) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return "", fmt.Errorf("seek local file %q: %w", displayPath, err)
@@ -854,6 +929,10 @@ func hashFileSHA256(f *os.File, expectedSize, maxBytes int64, displayPath string
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
+// --- Local Filesystem Guards & Buffering ---
+
+// openVerifiedLocalSource opens relPath inside root only if it is a regular,
+// non-symlink file within maxBytes, re-checking the opened file descriptor.
 func openVerifiedLocalSource(root *os.Root, relPath, displayPath string, maxBytes int64) (*os.File, int64, error) {
 	linfo, err := root.Lstat(relPath)
 	if err != nil {
@@ -887,6 +966,8 @@ func openVerifiedLocalSource(root *os.Root, relPath, displayPath string, maxByte
 	return f, finfo.Size(), nil
 }
 
+// checkLocalDest verifies relPath does not exist (unless force is true) and
+// refuses to overwrite symlinks or non-regular files.
 func checkLocalDest(root *os.Root, relPath, displayPath string, force bool) error {
 	info, err := root.Lstat(relPath)
 	if err != nil {
@@ -904,11 +985,13 @@ func checkLocalDest(root *os.Root, relPath, displayPath string, force bool) erro
 	return nil
 }
 
+// cappedBuffer is a bytes.Buffer wrapper that rejects writes exceeding max bytes.
 type cappedBuffer struct {
 	buf bytes.Buffer
 	max int
 }
 
+// Write appends p to buf unless doing so would exceed the configured safety cap.
 func (c *cappedBuffer) Write(p []byte) (int, error) {
 	if c.max > 0 && c.buf.Len()+len(p) > c.max {
 		return 0, fmt.Errorf("remote output exceeded safety cap of %d bytes", c.max)

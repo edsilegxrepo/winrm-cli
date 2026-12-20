@@ -1,9 +1,17 @@
+// Test strategy for internal/completion:
+//   - Verifies Generate returns valid shell headers, all subcommands, and key
+//     security/transfer flags for bash, zsh, and fish, and rejects unknown shells.
+//   - Isolation: pure string assertions with no filesystem, env, or network access.
+//   - Key edge cases: unsupported shell name ("powershell") returns an error.
+//   - Platform notes: none.
 package completion
 
 import (
 	"strings"
 	"testing"
 )
+
+// --- Completion Script Generation ---
 
 func TestGenerateAllShells(t *testing.T) {
 	for _, tc := range []struct {

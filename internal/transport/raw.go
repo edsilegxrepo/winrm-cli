@@ -1,3 +1,6 @@
+// raw.go provides RawClient, a synchronous WS-Man SOAP client backed by a single
+// winrm.Transporter for callers that need direct shell/Send/Receive control
+// without background Receive goroutine contention.
 package transport
 
 import (
@@ -10,6 +13,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 	"github.com/masterzen/winrm"
 )
+
+// --- Client Type & Constructor ---
 
 // RawClient issues synchronous WS-Man SOAP RPCs on a single winrm.Transporter.
 // Using it for streaming uploads avoids contention with a background Receive goroutine
@@ -43,6 +48,8 @@ func NewRawClient(cfg config.Config) (*RawClient, error) {
 	if tr == nil {
 		return nil, fmt.Errorf("failed to construct WinRM transporter for auth mode %q", cfg.Auth)
 	}
+	// Reuse the single transporter via the decorator so winrm shares the same
+	// auth/connection state across RawClient calls.
 	params := BuildParameters(cfg, func() winrm.Transporter { return tr })
 	client, err := winrm.NewClientWithParameters(ep, cfg.Username, cfg.Password, params)
 	if err != nil {
@@ -60,6 +67,8 @@ func NewRawClient(cfg config.Config) (*RawClient, error) {
 		params: params,
 	}, nil
 }
+
+// --- WS-Man SOAP Operations ---
 
 // OpenShell creates a remote WS-Man shell and returns its shell ID.
 func (r *RawClient) OpenShell() (string, error) {

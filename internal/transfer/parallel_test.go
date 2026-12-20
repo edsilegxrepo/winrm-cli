@@ -1,3 +1,14 @@
+// Test strategy for parallel range downloads.
+//
+// Verifies download concurrency validation, multi-worker byte-range reassembly
+// with non-even remainders, transient HTTP 503 retries on individual range
+// commands, aggregate progress reporting, SHA-256 mismatch rejection without
+// committing the destination file, worker error handling (overflow, truncation,
+// non-zero exit), remote Signal cancellation on overflow, and debug stats logs.
+// Uses an in-process httptest.Server WS-Man mock that decodes PowerShell
+// -EncodedCommand UTF-16LE range scripts, isolated with t.TempDir().
+//
+// Platform note: POSIX 0600 file-mode assertions are skipped on Windows.
 package transfer
 
 import (
@@ -26,6 +37,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 )
 
+// --- Concurrency Validation Tests ---
+
 func TestValidateDownloadConcurrency(t *testing.T) {
 	for _, ok := range []int{0, 1, 4, MaxDownloadConcurrency} {
 		if err := ValidateDownloadConcurrency(ok); err != nil {
@@ -39,6 +52,10 @@ func TestValidateDownloadConcurrency(t *testing.T) {
 	}
 }
 
+// --- Parallel Range Mock Helpers ---
+
+// decodeEncodedCommand extracts and decodes the UTF-16LE PowerShell script from a
+// WS-Man shell/Command SOAP body containing -EncodedCommand.
 func decodeEncodedCommand(t *testing.T, soapBody string) string {
 	t.Helper()
 	re := regexp.MustCompile(`-EncodedCommand ([A-Za-z0-9+/=]+)`)
@@ -57,6 +74,9 @@ func decodeEncodedCommand(t *testing.T, soapBody string) string {
 	return string(utf16.Decode(u16))
 }
 
+// newParallelRangeMock starts an httptest.Server that serves metadata headers and
+// byte-range slices parsed from PowerShell Seek/rem scripts, optionally overriding
+// the advertised SHA-256 digest or injecting one transient HTTP 503 on a range command.
 func newParallelRangeMock(t *testing.T, payload []byte, overrideSHA string, failOnceRange bool) (*httptest.Server, *int) {
 	t.Helper()
 	sum := sha256.Sum256(payload)
@@ -131,6 +151,8 @@ func newParallelRangeMock(t *testing.T, payload []byte, overrideSHA string, fail
 	t.Cleanup(srv.Close)
 	return srv, &rangeCmds
 }
+
+// --- Parallel Download & Retry Tests ---
 
 func TestParallelDownloadVerifiedAndRetry(t *testing.T) {
 	dir := t.TempDir()
@@ -210,6 +232,8 @@ func TestParallelDownloadVerifiedAndRetry(t *testing.T) {
 		t.Fatalf("expected mismatched parallel download not to be written, stat err=%v", err)
 	}
 }
+
+// --- Worker Error & Logging Tests ---
 
 func TestParallelDownloadWorkerErrorsAndLogger(t *testing.T) {
 	dir := t.TempDir()

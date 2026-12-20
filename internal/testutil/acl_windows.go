@@ -2,6 +2,14 @@
 
 // Package testutil provides compiler-isolated cross-platform filesystem and ACL helpers
 // for winrm-cli tests. It must only be imported from *_test.go files.
+//
+// Core components (Windows implementation):
+//   - CurrentUserSID / SetProtectedDACL / RestrictDirOwnerOnly: builds protected NTFS
+//     DACLs to prevent tests from inheriting broad ACEs from %TEMP%.
+//   - MakePrivateTempDir / MakePrivateTempDirInWD: creates owner-only temp directories.
+//   - GrantUsersReadACE / GrantUsersWriteACE: injects BUILTIN\Users ACEs for negative tests.
+//   - MakeDirJunction / IsSymlinkPrivError: unprivileged directory-junction fallback and
+//     ERROR_PRIVILEGE_NOT_HELD detection for os.Symlink.
 package testutil
 
 import (
@@ -12,6 +20,8 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// --- Token SID and Protected DACL Helpers ---
 
 // CurrentUserSID returns a copy of the current process token user's SID.
 func CurrentUserSID(t *testing.T) *windows.SID {
@@ -69,6 +79,8 @@ func RestrictDirOwnerOnly(t *testing.T, dir string) {
 	})
 }
 
+// --- Private Temp Directory Helpers ---
+
 // MakePrivateTempDir returns t.TempDir() hardened with a protected owner-only NTFS DACL.
 func MakePrivateTempDir(t *testing.T) string {
 	t.Helper()
@@ -94,6 +106,8 @@ func MakePrivateTempDirInWD(t *testing.T, prefix string) string {
 	return dir
 }
 
+// --- Permissive ACE Test Helpers ---
+
 // GrantUsersReadACE replaces path's DACL to grant the current user full access and BUILTIN\Users read access.
 func GrantUsersReadACE(t *testing.T, path string) {
 	t.Helper()
@@ -106,6 +120,8 @@ func GrantUsersWriteACE(t *testing.T, path string) {
 	grantUserAndBuiltinUsers(t, path, windows.GENERIC_WRITE)
 }
 
+// grantUserAndBuiltinUsers replaces path's DACL with a protected DACL granting full
+// access to the current user and the specified perms to BUILTIN\Users.
 func grantUserAndBuiltinUsers(t *testing.T, path string, perms windows.ACCESS_MASK) {
 	t.Helper()
 	userSID := CurrentUserSID(t)
@@ -134,6 +150,8 @@ func grantUserAndBuiltinUsers(t *testing.T, path string, perms windows.ACCESS_MA
 		},
 	})
 }
+
+// --- Junction and Symlink Helpers ---
 
 // MakeDirJunction creates an unprivileged NTFS directory junction at link pointing to target.
 func MakeDirJunction(t *testing.T, target, link string) {

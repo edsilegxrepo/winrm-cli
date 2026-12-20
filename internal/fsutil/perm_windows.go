@@ -1,5 +1,13 @@
 //go:build windows
 
+// Windows implementation of NTFS DACL inspection and owner-only hardening for
+// config and script files.
+//
+// Because os.Lstat synthesizes POSIX mode bits on Windows, pre-open checks are
+// no-ops and security enforcement runs strictly against the opened file handle
+// via GetSecurityInfo (closing TOCTOU races). RestrictPrivateFile reopens the
+// existing handle with WRITE_DAC via kernel32 ReOpenFile and applies a protected
+// owner/SYSTEM/Administrators DACL.
 package fsutil
 
 import (
@@ -11,6 +19,8 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// --- Access Masks and Cached SIDs ---
 
 const (
 	// fileWriteMask covers standard/generic rights that allow modifying file contents or metadata.
@@ -32,6 +42,8 @@ var (
 	procReOpenFile    = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
 )
 
+// loadWellKnownSIDs lazily initializes and caches SIDs for Everyone,
+// BUILTIN\Users, and NT AUTHORITY\Authenticated Users once per process.
 func loadWellKnownSIDs() (*windows.SID, *windows.SID, *windows.SID, error) {
 	wellKnownSIDsOnce.Do(func() {
 		worldSIDCache, wellKnownSIDsErr = windows.CreateWellKnownSid(windows.WinWorldSid)
@@ -46,6 +58,8 @@ func loadWellKnownSIDs() (*windows.SID, *windows.SID, *windows.SID, error) {
 	})
 	return worldSIDCache, usersSIDCache, authUsersSIDCache, wellKnownSIDsErr
 }
+
+// --- Config and Script DACL Checks ---
 
 // CheckConfigPreOpen is a no-op on Windows because os.Lstat synthesizes 0666/0444 POSIX bits.
 // The real NTFS DACL is verified on the opened handle in CheckConfigFile.
@@ -71,12 +85,16 @@ func CheckScriptFile(f *os.File, _ os.FileInfo, path string) error {
 	return checkWindowsDACL(f, path, "script", fileWriteMask)
 }
 
+// checkWindowsDACL inspects the opened file handle's NTFS DACL and rejects NULL
+// DACLs or any non-inherit-only ACCESS_ALLOWED_ACE granting bits in forbiddenMask
+// to Everyone, BUILTIN\Users, or Authenticated Users.
 func checkWindowsDACL(f *os.File, path, label string, forbiddenMask windows.ACCESS_MASK) error {
 	sd, err := windows.GetSecurityInfo(
 		windows.Handle(f.Fd()),
 		windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION,
 	)
+	// Prevent GC from closing f's underlying handle while GetSecurityInfo uses Fd().
 	runtime.KeepAlive(f)
 	if err != nil {
 		return fmt.Errorf("inspect %s %q NTFS ACL: %w", label, path, err)
@@ -104,6 +122,7 @@ func checkWindowsDACL(f *os.File, path, label string, forbiddenMask windows.ACCE
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
 			continue
 		}
+		// Inherit-only ACEs apply to child objects, not directly to this file.
 		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
 			continue
 		}
@@ -125,6 +144,8 @@ func checkWindowsDACL(f *os.File, path, label string, forbiddenMask windows.ACCE
 	return nil
 }
 
+// --- Private File DACL Restriction ---
+
 // RestrictPrivateFile replaces an opened file's NTFS DACL with a protected owner-only DACL
 // granting Full Access solely to the current user, SYSTEM, and BUILTIN\Administrators.
 // It reopens a WRITE_DAC handle directly from f to remain TOCTOU-safe because os.Root.OpenFile
@@ -140,6 +161,7 @@ func RestrictPrivateFile(f *os.File) error {
 	if err != nil {
 		return fmt.Errorf("query current process token user: %w", err)
 	}
+	// D:P disables ACL inheritance; grant Full Access only to current user, SYSTEM, and Administrators.
 	sddl := fmt.Sprintf("D:P(A;;FA;;;%s)(A;;FA;;;SY)(A;;FA;;;BA)", tokUser.User.Sid.String())
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {

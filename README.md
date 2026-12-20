@@ -36,6 +36,7 @@ Built against [`github.com/masterzen/winrm`](https://github.com/masterzen/winrm)
 ```sh
 make lint           # mod tidy, gofumpt, go vet, golangci-lint, govulncheck, gosec (alias: make vet)
 make test           # go test -v -cover ./...
+make e2e            # auto-builds temp binary (winrm-cli / .exe), runs 21 live E2E scenarios, cleans up
 make build          # emits $BIN_DIR/winrm-cli (static Linux ELF, CGO_ENABLED=0)
 make build-windows  # emits $BIN_DIR/winrm-cli.exe (PE32+)
 make build-all      # builds both Linux and Windows binaries
@@ -48,8 +49,8 @@ make clean          # removes built winrm-cli artifacts from $BIN_DIR and $DIST_
 ```sh
 go vet ./...
 go test -trimpath -buildvcs=false -v ./...
-CGO_ENABLED=0 GOOS=linux   go build -trimpath -buildvcs=false -buildmode=pie -ldflags "-s -w -X main.version=2.0.0" -o ../bin/winrm-cli ./cmd/winrm-cli
-CGO_ENABLED=0 GOOS=windows go build -trimpath -buildvcs=false -buildmode=pie -ldflags "-s -w -X main.version=2.0.0" -o ../bin/winrm-cli.exe ./cmd/winrm-cli
+CGO_ENABLED=0 GOOS=linux   go build -trimpath -buildvcs=false -buildmode=pie -ldflags "-s -w -X main.version=2.1.0" -o ../bin/winrm-cli ./cmd/winrm-cli
+CGO_ENABLED=0 GOOS=windows go build -trimpath -buildvcs=false -buildmode=pie -ldflags "-s -w -X main.version=2.1.0" -o ../bin/winrm-cli.exe ./cmd/winrm-cli
 ```
 
 ---
@@ -93,6 +94,7 @@ Verified **0 known vulnerabilities** and **0 leaked secrets** on `2026-12-19` vi
 
 | Direct Dependency | Version | Purpose |
 | :--- | :--- | :--- |
+| `github.com/edsilegxrepo/secretprotector` | `v0.1.1` | Local secret encryption/decryption (`v1:gcm:` AES-256-GCM + AAD) and key-file hardening |
 | `github.com/masterzen/winrm` | `v0.0.0-20261203182748-da935e8e1142` | WS-Man/WinRS SOAP client and auth transports |
 | `github.com/jcmturner/gokrb5/v8` | `v8.4.4` | Kerberos `krb5.conf` and ccache diagnostics |
 | `golang.org/x/net` | `v0.65.0` | SOCKS5 proxy dialer |
@@ -119,14 +121,14 @@ Latest full 5-phase audit run via `code_audit.sh --auto --fix` (`2026-12-19`, **
 | **1. Syntax / Style** | `pslint` (PSScriptAnalyzer v1.25.0) | **PASS** | Auto-fixed `scripts/winrm_env_setup.ps1` (1 style advisory: `PSAvoidUsingWriteHost`). |
 | **2. Logic / Safety** | `ast-grep` (Go & Bash) | **PASS** | `0 issues` (`go-audit.yml`, `bash-audit.yml`). |
 | **2. Logic / Safety** | `semgrep` | **TRIAGED (1)** | `internal/transport/transport.go:12` flags `math/rand/v2` — **intentional**, used strictly for non-cryptographic retry backoff jitter (`#nosec G404`). |
-| **2. Logic / Safety** | `gosec v2.30.0` | **TRIAGED (1 LOW)** | `internal/fsutil/perm_windows.go:94` `G103 (CWE-242)` — **intentional**, required Win32 cast `(*windows.SID)(unsafe.Pointer(&ace.SidStart))` (`24` files, `5,846` lines, `2` nosec). |
+| **2. Logic / Safety** | `gosec v2.30.0` | **PASS** | `0 issues` (`#nosec G103` scoped to Win32 SID cast in `internal/fsutil/perm_windows.go`). |
 | **4. Secrets** | `trufflehog v3.100.0` | **PASS** | `0` verified secrets, `0` unverified secrets (`294` chunks, `1.78 MB`). |
 | **5. Supply Chain** | `grype` | **PASS** | `No vulnerabilities found`. |
 | **5. Supply Chain** | `govulncheck` | **PASS** | `No vulnerabilities found.` |
 
 ### Test Coverage & Best Practices
-- **Automated coverage (`go1.27.5 linux/amd64`, `-race`):** **`82.4%` total** across **90 Go test functions** — every `internal/*` package is **≥ 80.0%** (see [TESTING.md](TESTING.md)).
-- **Live E2E verification:** 20 scripted scenarios in `scripts/e2e_winrm.sh` (`19 passed, 0 failed, 1 skipped` on workgroup VM; `20/20` on AD domain-joined Kerberos host; see [docs/E2E_HOWTO.md](docs/E2E_HOWTO.md)).
+- **Automated coverage (`go1.27.5`, `-race`):** **`83.0%` total (Linux/WSL)** · **`80.3%` total (Native Windows)** across **104 Go test functions** (`24` test files) — every `internal/*` package passes on both platforms (see [TESTING.md](TESTING.md)).
+- **Live E2E verification:** 21 scripted scenarios in `scripts/e2e_winrm.sh` (`20 passed, 0 failed, 1 skipped` on workgroup VM via both WSL Linux binary and Cygwin Windows `.exe`; `21/21` on AD domain-joined Kerberos host; requires `jq`; see [docs/E2E_HOWTO.md](docs/E2E_HOWTO.md)).
 - **Best practices enforced:** Per-subcommand `flag.NewFlagSet`, zero mutation of `winrm.DefaultParameters`, typed error matching (`errors.AsType`), `sync.WaitGroup.Go`, bounded retry backoff (`min(attempt, 6)`), UTF-8-safe buffer truncation (`LimitedBuffer`), Base64-encoded PowerShell remote paths (`psUTF8Literal`), and shell-completion flag parity verified by `TestCompletionFlagParity`.
 
 ---
@@ -134,13 +136,14 @@ Latest full 5-phase audit run via `code_audit.sh --auto --fix` (`2026-12-19`, **
 ## Subcommands
 
 ```text
-winrm-cli exec       [flags] [--] <command> [args...]
-winrm-cli check      [flags]
-winrm-cli script     [flags] <file>
-winrm-cli upload     [flags] <local> <remote>
-winrm-cli download   [flags] <remote> <local>
-winrm-cli gencert    [flags]
-winrm-cli completion <bash|zsh|fish>
+winrm-cli exec           [flags] [--] <command> [args...]
+winrm-cli check          [flags]
+winrm-cli script         [flags] <file>
+winrm-cli upload         [flags] <local> <remote>
+winrm-cli download       [flags] <remote> <local>
+winrm-cli gencert        [flags]
+winrm-cli encrypt-secret [flags]
+winrm-cli completion     <bash|zsh|fish>
 winrm-cli version
 winrm-cli --version
 ```
@@ -316,6 +319,8 @@ Pre-execution and transport failures use granular codes (`3–9`) and emit match
 | `9` | `wsman_fault` | Structured `*winrm.ExecuteCommandError` SOAP fault |
 | *N* | `remote_exit` | Exact non-zero remote exit code (`exec`, `script`) |
 
+**Auth error diagnostics:** On exit `5` (`auth`), `check`, `exec` (text `hint:` line and optional JSON `"hint"` field), `script`, `upload`, and `download` decode CredSSP NTSTATUS codes (e.g., `0xC0000234` account locked out, `0xC000006A` wrong password, `0xC0000072` disabled), Kerberos KDC/AP errors, client-cert/TLS failures, and HTTP `401` vs `403`. *(Note: over NTLM/Basic, Windows WinRM omits NTSTATUS detail from HTTP `401` responses; check Event Log IDs `4625`/`4740` or probe with CredSSP.)*
+
 ---
 
 ## Examples and Deployment
@@ -335,12 +340,14 @@ WinRM Diagnostic Probe [OK] win01.example.com:5986 (https=true, auth=kerberos, 1
   [PASS] dns         (4ms)
          addresses: 192.168.200.43
   [PASS] tcp         (9ms)
-         remote: 192.168.200.43:5986
+         target: 192.168.200.43:5986
   [PASS] tls         (31ms)
          cipher: TLS_AES_128_GCM_SHA256
          version: TLS 1.3
   [PASS] auth_shell  (98ms)
-         shell_id: A1B2C3D4-0000-0000-0000-000000000001
+         auth: kerberos
+         message_encryption: true
+         shell_open_close: ok
 ```
 
 ### Command & PowerShell Execution (`exec`)
@@ -473,7 +480,7 @@ See [docs/E2E_HOWTO.md](docs/E2E_HOWTO.md) for the scripted Windows + Linux end-
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Architecture diagrams, data flow, concurrency model, package dependency DAG, and security architecture
-- [TESTING.md](TESTING.md) — Test suite design, 90 unit tests + 20 E2E scenarios, verified coverage report (`82.4%`), and troubleshooting
+- [TESTING.md](TESTING.md) — Test suite design, 104 unit tests + 21 E2E scenarios, verified coverage report (`83.0%` Linux / `80.3%` Windows), and troubleshooting
 - [docs/E2E_HOWTO.md](docs/E2E_HOWTO.md) — Scripted Windows lab VM setup and live E2E / stress testing guide
 - [docs/MODERNIZATION.md](docs/MODERNIZATION.md) — Go 1.27 modernization gap matrix and design notes
 - [CHANGELOG.md](CHANGELOG.md) — Version history and Apache 2.0 upstream attribution (`masterzen/winrm-cli`)

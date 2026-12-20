@@ -1,3 +1,6 @@
+// Shared flag registration, two-pass configuration precedence parsing,
+// secret resolution, transport session construction, JSON encoding, and
+// error redaction/diagnostic hint helpers used across CLI subcommands.
 package cli
 
 import (
@@ -16,6 +19,12 @@ import (
 	"github.com/masterzen/winrm"
 )
 
+// --- Flag Registration & Precedence Parsing ---
+
+// registerCommonFlags binds all flags shared by network-facing subcommands
+// (exec, check, script, upload, download) onto fs.
+// authStr is bound separately because config.Auth is a typed string enum that
+// is normalized (trimmed and lowercased) after parsing.
 func registerCommonFlags(fs *flag.FlagSet, cfg *config.Config, authStr *string) {
 	fs.StringVar(&cfg.ConfigFile, "config", cfg.ConfigFile, "Path to strict 0600 JSON config file (precedence: flags > WINRM_* > config > defaults)")
 	fs.StringVar(&cfg.Host, "host", cfg.Host, "Target hostname or IP address (required)")
@@ -57,6 +66,9 @@ func registerCommonFlags(fs *flag.FlagSet, cfg *config.Config, authStr *string) 
 // parseWithPrecedence parses flags with exact precedence: CLI flags > WINRM_* > --config > defaults.
 func parseWithPrecedence(name string, args []string, opts Options, requireCmd bool, extra func(*flag.FlagSet, *config.Config)) (*flag.FlagSet, config.Config, bool, error) {
 	// Pass 1: discover --config and syntax errors.
+	// Output is discarded so flag.FlagSet does not emit duplicate errors; callers
+	// receive structured *config.ExitError values instead (except --help, which
+	// writes usage directly to opts.Stdout).
 	probeCfg := config.Defaults()
 	probeCfg.RequireCommand = requireCmd
 	probeCfg.EnvLookup = opts.EnvLookup
@@ -118,6 +130,8 @@ func parseWithPrecedence(name string, args []string, opts Options, requireCmd bo
 		return nil, config.Config{}, false, &config.ExitError{Code: config.ExitUsage, Err: err}
 	}
 
+	// Track explicitly provided CLI flags so downstream validation can distinguish
+	// an intentional empty string (e.g. --password "") from an unset flag.
 	cfg.SetFlags = make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) {
 		cfg.SetFlags[f.Name] = true
@@ -132,6 +146,8 @@ func parseWithPrecedence(name string, args []string, opts Options, requireCmd bo
 			cfg.MasterKeyEnvSet = true
 		}
 	})
+	// Passing only one master-key source on the CLI strictly overrides the other
+	// source inherited from --config or environment variables so the two do not conflict.
 	if cfg.SetFlags["master-key-file"] && !cfg.SetFlags["master-key-env"] {
 		cfg.MasterKeyEnv = ""
 		cfg.MasterKeyEnvSet = false
@@ -144,6 +160,8 @@ func parseWithPrecedence(name string, args []string, opts Options, requireCmd bo
 	return fs, cfg, false, nil
 }
 
+// --- Validation & Session Builders ---
+
 // validateAndResolve validates cfg, resolves passwords/encrypted secrets, and emits non-fatal warnings to stderr.
 func validateAndResolve(ctx context.Context, cfg config.Config, stderr io.Writer, printWarnings bool) (config.Config, error) {
 	if err := cfg.Validate(); err != nil {
@@ -152,6 +170,8 @@ func validateAndResolve(ctx context.Context, cfg config.Config, stderr io.Writer
 	cfg, err := cfg.ResolveSecrets(ctx)
 	if err != nil {
 		code, _ := transport.ClassifyError(err)
+		// Map generic runtime errors during secret resolution to usage errors so
+		// callers get a deterministic configuration exit code.
 		if code == config.ExitRuntime {
 			code = config.ExitUsage
 		}
@@ -165,6 +185,8 @@ func validateAndResolve(ctx context.Context, cfg config.Config, stderr io.Writer
 	return cfg, nil
 }
 
+// openClientSession applies CmdTimeout to both context and WS-Man timeout settings,
+// constructs a standard winrm.Client, and initializes an optional debug logger.
 func openClientSession(ctx context.Context, cfg config.Config, opts Options) (context.Context, context.CancelFunc, config.Config, *winrm.Client, *slog.Logger, error) {
 	cancel := func() {}
 	if cfg.CmdTimeout > 0 {
@@ -180,6 +202,8 @@ func openClientSession(ctx context.Context, cfg config.Config, opts Options) (co
 	return ctx, cancel, cfg, client, newDebugLogger(cfg.Debug, opts.Stderr), nil
 }
 
+// openTransferSession applies CmdTimeout and constructs a transport.RawClient for
+// direct SOAP Send/Receive file transfers, along with an optional debug logger.
 func openTransferSession(ctx context.Context, cfg config.Config, opts Options) (context.Context, context.CancelFunc, config.Config, *transport.RawClient, *slog.Logger, error) {
 	cancel := func() {}
 	if cfg.CmdTimeout > 0 {
@@ -195,6 +219,10 @@ func openTransferSession(ctx context.Context, cfg config.Config, opts Options) (
 	return ctx, cancel, cfg, rc, newDebugLogger(cfg.Debug, opts.Stderr), nil
 }
 
+// --- Logging, JSON & Error Redaction ---
+
+// newDebugLogger returns a text slog.Logger writing debug records to stderr when
+// enabled is true, or nil when debug logging is disabled.
 func newDebugLogger(enabled bool, stderr io.Writer) *slog.Logger {
 	if !enabled {
 		return nil
@@ -202,6 +230,8 @@ func newDebugLogger(enabled bool, stderr io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
+// writeJSON encodes v as pretty-printed JSON without HTML escaping (preserving
+// characters such as &, <, and > in remote command output).
 func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
@@ -209,6 +239,9 @@ func writeJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
+// redactErr replaces password and proxy credential substrings in err using
+// transport.RedactSecrets, returning the original error when unchanged so
+// sentinel errors (such as errors.Is targets) remain intact.
 func redactErr(err error, cfg config.Config) error {
 	if err == nil {
 		return nil
@@ -218,4 +251,17 @@ func redactErr(err error, cfg config.Config) error {
 		return err
 	}
 	return errors.New(redacted)
+}
+
+// wrapAuthHint redacts err and appends an actionable authentication hint when
+// code is ExitAuth and transport.DiagnoseAuthError recognizes the failure.
+func wrapAuthHint(err error, cfg config.Config, code int) error {
+	redacted := redactErr(err, cfg)
+	if redacted == nil || code != config.ExitAuth {
+		return redacted
+	}
+	if hint := transport.DiagnoseAuthError(err, cfg.Auth); hint != "" {
+		return fmt.Errorf("%s\nhint: %s", redacted, hint)
+	}
+	return redacted
 }

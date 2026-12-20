@@ -1,3 +1,18 @@
+// Package certgen generates self-signed X.509 client certificates suitable for
+// Windows WS-Man certificate mapping and writes them to disk with atomic,
+// symlink-safe, owner-only permission hardening.
+//
+// Core components:
+//   - Config / Defaults / Validate: enforces approved key algorithms (ECDSA P-256/
+//     P-384/P-521, RSA 2048/4096), positive validity, and non-empty UPN CommonName.
+//   - Generate: produces a self-signed v3 certificate with ExtKeyUsageClientAuth
+//     and Microsoft's szOID_NT_PRINCIPAL_NAME SAN extension in PEM format.
+//   - WriteFiles: pre-flights both output targets, rejects identical paths/hard links,
+//     and writes private key (0600 / protected NTFS DACL) and cert (0644) atomically
+//     via os.Root and fsutil.WriteAtomicScoped.
+//
+// Data flow: callers build or customize Defaults(), call Generate(cfg) to obtain
+// PEM-encoded cert/key bytes in memory, then persist them with WriteFiles.
 package certgen
 
 import (
@@ -21,6 +36,8 @@ import (
 
 	"github.com/edsilegxrepo/winrm-cli/internal/fsutil"
 )
+
+// --- Key and Certificate Configuration ---
 
 // KeyType identifies the asymmetric key algorithm used for client certificate generation.
 type KeyType string
@@ -71,6 +88,8 @@ func Defaults() Config {
 	}
 }
 
+// --- UPN SAN Extension Encoding ---
+
 type otherName struct {
 	A string `asn1:"utf8"`
 }
@@ -91,6 +110,8 @@ var (
 	oidSubjectAltName = asn1.ObjectIdentifier{2, 5, 29, 17}
 )
 
+// upnExtensionValue ASN.1-encodes Subject.CommonName as a Subject Alternative Name
+// otherName entry using szOID_NT_PRINCIPAL_NAME for Windows WS-Man client mapping.
 func upnExtensionValue(subject pkix.Name) ([]byte, error) {
 	return asn1.Marshal(generalNames{
 		GeneralName: generalName{
@@ -120,6 +141,8 @@ func (c Config) Validate() error {
 	}
 	return errors.Join(errs...)
 }
+
+// --- Key and Certificate Generation ---
 
 // Generate creates a self-signed X.509 client certificate and private key in PEM format.
 func Generate(cfg Config) (certPEM, keyPEM []byte, err error) {
@@ -165,6 +188,7 @@ func Generate(cfg Config) (certPEM, keyPEM []byte, err error) {
 		return nil, nil, fmt.Errorf("marshal UPN SAN extension: %w", err)
 	}
 
+	// Use a random 160-bit serial number per RFC 5280 collision-resistance guidance.
 	serialLimit := new(big.Int).Lsh(big.NewInt(1), 8*20)
 	serialNum, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {
@@ -205,6 +229,7 @@ func Generate(cfg Config) (certPEM, keyPEM []byte, err error) {
 	return certPEM, keyPEM, nil
 }
 
+// generateECDSA creates an ECDSA private key on the requested NIST curve.
 func generateECDSA(curve Curve) (*ecdsa.PrivateKey, error) {
 	switch curve {
 	case CurveP256:
@@ -218,6 +243,7 @@ func generateECDSA(curve Curve) (*ecdsa.PrivateKey, error) {
 	}
 }
 
+// marshalPrivateKeyPEM encodes an RSA (PKCS#1) or ECDSA (SEC 1) private key as PEM.
 func marshalPrivateKeyPEM(key any) ([]byte, error) {
 	var block *pem.Block
 	switch k := key.(type) {
@@ -240,6 +266,8 @@ func marshalPrivateKeyPEM(key any) ([]byte, error) {
 	}
 	return pem.EncodeToMemory(block), nil
 }
+
+// --- Scoped Atomic Output ---
 
 // WriteFiles writes the private key (0600) and certificate (0644) atomically inside
 // os.Root to prevent symlink escapes and mode-race windows. When force is false it
@@ -273,6 +301,8 @@ func WriteFiles(certPath, keyPath string, certPEM, keyPEM []byte, force bool) er
 	return nil
 }
 
+// rejectSamePath ensures certPath and keyPath do not point to the same cleaned path
+// (case-insensitive on Windows) or existing inode/file (e.g., via hard link).
 func rejectSamePath(certPath, keyPath string) error {
 	absCert, err := filepath.Abs(certPath)
 	if err != nil {
@@ -299,6 +329,8 @@ func rejectSamePath(certPath, keyPath string) error {
 	return nil
 }
 
+// checkTarget verifies via os.Root.Lstat that an existing target is a regular file
+// (not a symlink or directory) and enforces no-overwrite when force is false.
 func checkTarget(path string, force bool) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -330,6 +362,8 @@ func checkTarget(path string, force bool) error {
 	return nil
 }
 
+// writeAtomicScoped opens path's parent directory via os.OpenRoot and delegates to
+// fsutil.WriteAtomicScoped for durable, permission-enforced writes.
 func writeAtomicScoped(path string, data []byte, perm os.FileMode, force bool) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -347,6 +381,7 @@ func writeAtomicScoped(path string, data []byte, perm os.FileMode, force bool) e
 	return fsutil.WriteAtomicScoped(root, base, data, perm, force)
 }
 
+// removeScoped removes path strictly through an os.OpenRoot handle on its parent directory.
 func removeScoped(path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {

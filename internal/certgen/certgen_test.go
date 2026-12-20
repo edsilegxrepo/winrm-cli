@@ -1,3 +1,12 @@
+// Tests for self-signed X.509 client certificate generation and atomic output safety.
+//
+// Strategy:
+//   - Parses generated PEM pairs with tls.X509KeyPair and x509.ParseCertificate to
+//     verify ECDSA curves, RSA key sizes, v3 ClientAuth EKU, UPN defaults, and NotBefore backdating.
+//   - Isolates file output in t.TempDir() and uses testutil helpers to assert overwrite
+//     protection, symlink/directory/same-path/hardlink refusal, rollback, and permission restoration.
+//   - Platform notes: Unix checks 0644/0600 modes; Windows verifies NTFS DACLs via
+//     fsutil.CheckConfigFile and skips unprivileged file symlink tests gracefully.
 package certgen
 
 import (
@@ -17,6 +26,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/fsutil"
 	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
+
+// --- Certificate Generation Tests ---
 
 func TestGenerateECDSACurves(t *testing.T) {
 	cases := []struct {
@@ -122,6 +133,8 @@ func TestGenerateRejectsWeakOrInvalidConfig(t *testing.T) {
 		t.Fatal("expected error for empty CN")
 	}
 }
+
+// --- File Output and Safety Tests ---
 
 func TestWriteFilesPermissionsAndOverwriteProtection(t *testing.T) {
 	dir := t.TempDir()
@@ -253,6 +266,8 @@ func TestWriteFilesPermissionsAndOverwriteProtection(t *testing.T) {
 		t.Fatalf("expected same-file hardlink rejection, got %v", err)
 	}
 }
+
+// --- Defaults and Helper Tests ---
 
 func TestDefaultsUPNAndNotBeforeBackdate(t *testing.T) {
 	cfg := Defaults()

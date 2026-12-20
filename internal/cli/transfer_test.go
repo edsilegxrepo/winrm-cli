@@ -1,3 +1,13 @@
+// Test strategy for transfer, script, version, and completion CLI helpers:
+//   - Verifies formatBytes units, ResolveVersion fallback, runCompletion errors,
+//     upload/download JSON/text flows, transfer flag validation,
+//     openTransferSession TLS errors, and script JSON/dry-run/SHA-256 exit codes.
+//   - Isolation: uses a shared httptest.Server SOAP mock (newCLITransferMock)
+//     that records Send streams and returns synthetic Receive stdout/exit codes,
+//     plus temp directories and in-memory Options buffers.
+//   - Key edge cases: --download-concurrency rejected on upload, SHA-256 pin
+//     mismatch (ExitIntegrity), and preserved non-zero remote exit codes.
+//   - Platform notes: none (pure mock HTTP and temp-dir tests).
 package cli
 
 import (
@@ -24,6 +34,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 	"github.com/edsilegxrepo/winrm-cli/internal/transfer"
 )
+
+// --- Formatting, Version & Completion Helpers ---
 
 func TestFormatBytes(t *testing.T) {
 	cases := []struct {
@@ -66,6 +78,10 @@ func TestResolveVersionAndCompletion(t *testing.T) {
 	}
 }
 
+// --- Transfer Mock & Subcommand Flows ---
+
+// newCLITransferMock starts a local SOAP server stubbing WS-Man Create, Command,
+// Send, Receive, and Delete responses for CLI transfer and script tests.
 func newCLITransferMock(t *testing.T, stdout string, exitCode int) (*httptest.Server, *bytes.Buffer) {
 	t.Helper()
 	var (
@@ -184,6 +200,8 @@ func TestRunTransferSubcommands(t *testing.T) {
 		t.Fatal("expected openTransferSession error on TLS 1.0")
 	}
 }
+
+// --- Script Subcommand JSON & Exit Codes ---
 
 func TestRunScriptJSONAndExitCodes(t *testing.T) {
 	dir := testutil.MakePrivateTempDir(t)

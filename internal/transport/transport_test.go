@@ -1,3 +1,13 @@
+// Test strategy:
+//   - Verifies decorator dispatch for every auth mode, parameter immutability,
+//     TLS/cert endpoint loading, PowerShell command preparation, retry rules,
+//     timeout capping, and concurrent stream/stdin handling.
+//   - Uses in-process httptest.Server WS-Man mocks, t.TempDir() with generated
+//     certgen PEMs, and in-memory io.Pipe/failWriter/errReader doubles.
+//   - Key edge cases: CreateShell-only retry without duplicated stdout, open
+//     stdin pipe exit without hang, no Signal on clean exit, and draining src
+//     on local write errors to prevent io.PipeWriter deadlocks.
+//   - Platform notes: OS-independent; uses loopback port 1 for unreachable proxy test.
 package transport
 
 import (
@@ -21,6 +31,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 	"github.com/masterzen/winrm"
 )
+
+// --- Client, Endpoint & Command Construction ---
 
 func TestBuildDecoratorDispatch(t *testing.T) {
 	t.Run("basic returns nil decorator", func(t *testing.T) {
@@ -223,6 +235,8 @@ func TestPrepareCommandIncludingPSFile(t *testing.T) {
 	}
 }
 
+// --- Retries & Mock WS-Man Execution ---
+
 func TestDoWithRetry(t *testing.T) {
 	attempts := 0
 	err := DoWithRetry(t.Context(), 2, time.Millisecond, nil, "test", func() error {
@@ -324,6 +338,8 @@ func TestRunCommandRetriesOnlyCreateShellAndDoesNotDuplicateOutput(t *testing.T)
 	}
 }
 
+// newMockWinRMServer returns a *winrm.Client backed by an in-process SOAP server
+// that records the execute request body and whether a Signal RPC was sent.
 func newMockWinRMServer(t *testing.T, stdoutText, stderrText string, exitCode int, sawArgs *atomic.Value, sawSignal *atomic.Bool) *winrm.Client {
 	t.Helper()
 	b64Out := base64.StdEncoding.EncodeToString([]byte(stdoutText))
@@ -432,6 +448,8 @@ func TestRunCommandReportsStdoutWriteError(t *testing.T) {
 	}
 }
 
+// --- Error Wrapping, Proxies & Timeouts ---
+
 func TestWrapWinRMErrorUsesAsType(t *testing.T) {
 	raw := &winrm.ExecuteCommandError{}
 	wrapped := wrapWinRMError("execute command", raw)
@@ -521,6 +539,8 @@ func TestApplyCmdTimeout(t *testing.T) {
 		t.Fatalf("expected op=PT10S http=12s, got op=%s http=%s", got.OpTimeout, got.Timeout)
 	}
 }
+
+// --- Stream Copying ---
 
 type errReader struct{ err error }
 

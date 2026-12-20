@@ -1,3 +1,14 @@
+// Tests for os.Root-confined script loading, SHA-256 pinning, and text sanitization.
+//
+// Strategy:
+//   - Uses testutil.MakePrivateTempDir so Windows files do not inherit permissive %TEMP% ACEs.
+//   - Verifies BOM stripping, CRLF normalization, case-insensitive SHA-256 pin matching,
+//     absolute paths through symlinked/junction roots, and rejection of traversal, leaf
+//     symlinks, non-regular files, writable permissions, oversize files, and bad pins.
+//   - Verifies SanitizeText rejects invalid UTF-8, C0/C1 controls, bare CR, bidi/zero-width
+//     Unicode chars, mid-file BOMs, and whitespace-only content.
+//   - Platform notes: Windows falls back to NTFS directory junctions when unprivileged
+//     os.Symlink fails, and checks NTFS ACL rejection text instead of POSIX mode text.
 package script
 
 import (
@@ -11,6 +22,8 @@ import (
 
 	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
+
+// --- Loader Happy Path and Symlink Tests ---
 
 func TestLoadFileHappyPathBOMCRLFAndSHA256(t *testing.T) {
 	dir := testutil.MakePrivateTempDir(t)
@@ -77,6 +90,8 @@ func TestLoadFileAbsolutePathThroughSymlinkedRoot(t *testing.T) {
 		t.Fatal("expected symlinked leaf script to be rejected")
 	}
 }
+
+// --- Security Rejection Tests ---
 
 func TestLoadFileSecurityRejections(t *testing.T) {
 	root := testutil.MakePrivateTempDir(t)
@@ -202,6 +217,8 @@ func TestLoadFileSecurityRejections(t *testing.T) {
 		})
 	}
 }
+
+// --- Sanitization Tests ---
 
 func TestSanitizeTextRejectsDangerousBytes(t *testing.T) {
 	tests := []struct {

@@ -1,3 +1,11 @@
+// Test strategy:
+//   - Verifies IsSecretError classification, SecretHint remediation guidance,
+//     SecretFailureReport stage layout/exit codes, password redaction, and
+//     FormatText output for preflight secret resolution failures.
+//   - Pure unit tests with synthetic wrapped errors (no filesystem or network).
+//   - Key edge cases: ErrKeyIO combined with os.ErrNotExist vs permission errors,
+//     unrelated errors returning empty hints, and unexpected error_code fallback.
+//   - Platform notes: OS-independent; hints cover both Unix chmod and Windows DACLs.
 package probe
 
 import (
@@ -11,6 +19,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 )
+
+// --- Secret Failure Hints & Report ---
 
 func TestSecretHintAndFailureReport(t *testing.T) {
 	cases := []struct {

@@ -1,3 +1,12 @@
+// Test strategy for secrets integration in config:
+//   - Verifies JSON config fields (encrypted_password, encrypted_proxy, master_key_file,
+//     master_key_env), same-file and env precedence/conflicts, validation constraints, and
+//     end-to-end ResolveSecrets decryption and error redaction.
+//   - Isolation: uses testutil.MakePrivateTempDir, t.Setenv, injected EnvLookup, and ephemeral
+//     keys generated via libsecsecrets.GenerateKey.
+//   - Edge cases: case-insensitive host/user AAD matching, swapped-host ErrIntegrity failure,
+//     overridden encrypted_proxy skipping validation/decryption, stdin collision with
+//     --master-key-file -, redacted proxy parse errors, and fail-fast ErrKeyAuth without a key.
 package config
 
 import (
@@ -12,6 +21,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
+
+// --- Config File Secret Fields and Conflicts ---
 
 func TestLoadFileSecretsFieldsAndConflicts(t *testing.T) {
 	dir := testutil.MakePrivateTempDir(t)
@@ -50,6 +61,8 @@ func TestLoadFileSecretsFieldsAndConflicts(t *testing.T) {
 	}
 }
 
+// --- Environment Variable Precedence ---
+
 func TestApplyEnvSecretsPrecedence(t *testing.T) {
 	cfg := Defaults()
 	cfg.EncryptedPassword = "v1:gcm:AAAA"
@@ -85,6 +98,8 @@ func TestApplyEnvSecretsPrecedence(t *testing.T) {
 		t.Fatalf("expected WINRM_MASTER_KEY_FILE to clear config master_key_env, got %+v", cfg2)
 	}
 }
+
+// --- Validation Constraints ---
 
 func TestValidateSecretsConstraints(t *testing.T) {
 	base := Defaults()
@@ -183,6 +198,8 @@ func TestValidateSecretsConstraints(t *testing.T) {
 		}
 	})
 }
+
+// --- End-to-End Secret Resolution ---
 
 func TestResolveSecretsLifecycle(t *testing.T) {
 	hexKey, err := libsecsecrets.GenerateKey()

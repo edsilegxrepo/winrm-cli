@@ -1,3 +1,19 @@
+// Package probe runs a read-only, multi-stage WinRM connectivity diagnostic
+// (DNS, TCP, TLS, and auth/shell open+close) and emits redacted text or JSON
+// reports without executing remote commands.
+//
+// Core components:
+//   - Report, Stage, ExitCode: structured diagnostic result model and exit-code
+//     mapping aligned with config exit constants.
+//   - IsSecretError, SecretHint, SecretFailureReport: preflight failure reporting
+//     when encrypted secret resolution fails before network probing.
+//   - Run: orchestrates DNS, TCP (direct, SOCKS5, or HTTP/HTTPS CONNECT proxy),
+//     TLS certificate/version inspection, and Kerberos/CredSSP/NTLM/shell checks.
+//   - FormatText, FormatJSON: deterministic report formatters.
+//
+// Data flow: config.Config drives sequential stages inside Run; downstream stages
+// are marked "skip" when DNS or TCP fails, and all error messages and proxy URLs
+// are scrubbed via transport.RedactSecrets / redactProxyURL before being stored.
 package probe
 
 import (
@@ -27,6 +43,8 @@ import (
 	krbconfig "github.com/jcmturner/gokrb5/v8/config"
 	"github.com/jcmturner/gokrb5/v8/credentials"
 )
+
+// --- Report Types & Exit Code Mapping ---
 
 // Stage captures the outcome, latency, details, and remediation hint of one probe stage.
 type Stage struct {
@@ -88,6 +106,8 @@ func (r Report) ExitCode() int {
 	return config.ExitRuntime
 }
 
+// --- Preflight Secret Failure Helpers ---
+
 // IsSecretError reports whether err is a preflight secret resolution or context error
 // that should emit a structured secrets failure report during check.
 func IsSecretError(err error) bool {
@@ -147,6 +167,8 @@ func SecretFailureReport(cfg config.Config, err error) Report {
 		Warnings:  cfg.Warnings(),
 	}
 }
+
+// --- Probe Orchestration ---
 
 // Run executes the read-only 4-stage diagnostic probe: DNS, TCP, TLS (if HTTPS),
 // and WinRM auth/shell open+close (zero remote payload execution).
@@ -239,6 +261,9 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) Report {
 	return report
 }
 
+// --- Stage 1 & 2: DNS, Dialing & Proxy Tunneling ---
+
+// probeDNS resolves cfg.Host unless it is an IP literal or delegated to a proxy.
 func probeDNS(ctx context.Context, cfg config.Config) Stage {
 	start := time.Now()
 	if cfg.IsIPHost() {
@@ -289,6 +314,7 @@ func probeDNS(ctx context.Context, cfg config.Config) Stage {
 	}
 }
 
+// dialTarget opens a TCP connection to target directly or through the configured SOCKS5/HTTP proxy.
 func dialTarget(ctx context.Context, cfg config.Config, target string) (net.Conn, map[string]string, error) {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -325,6 +351,7 @@ func dialTarget(ctx context.Context, cfg config.Config, target string) (net.Conn
 	return conn, details, nil
 }
 
+// redactProxyURL replaces any embedded userinfo with a static placeholder for safe reporting.
 func redactProxyURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -362,15 +389,19 @@ func buildBaseTLSConfig(cfg config.Config, serverName string) (*tls.Config, erro
 	return tlsCfg, nil
 }
 
+// bufferedConn ensures bytes read ahead by bufio.Reader during HTTP CONNECT
+// response parsing are returned before reading directly from the underlying Conn.
 type bufferedConn struct {
 	net.Conn
 	r *bufio.Reader
 }
 
+// Read drains buffered tunnel bytes before delegating to the wrapped net.Conn.
 func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.r.Read(p)
 }
 
+// dialViaHTTPProxy establishes an HTTP/HTTPS CONNECT tunnel to target.
 func dialViaHTTPProxy(ctx context.Context, cfg config.Config, target string, timeout time.Duration) (net.Conn, error) {
 	proxyURL, err := url.Parse(cfg.Proxy)
 	if err != nil {
@@ -429,6 +460,7 @@ func dialViaHTTPProxy(ctx context.Context, cfg config.Config, target string, tim
 		_ = conn.Close()
 		return nil, fmt.Errorf("proxy CONNECT rejected: %s", resp.Status)
 	}
+	// Clear tunnel handshake deadline so subsequent TLS/HTTP operations manage their own deadlines.
 	_ = conn.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {
 		return &bufferedConn{Conn: conn, r: br}, nil
@@ -436,6 +468,7 @@ func dialViaHTTPProxy(ctx context.Context, cfg config.Config, target string, tim
 	return conn, nil
 }
 
+// probeTCP checks TCP reachability to target (directly or via proxy) and closes immediately.
 func probeTCP(ctx context.Context, cfg config.Config) Stage {
 	start := time.Now()
 	target := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.EffectivePort()))
@@ -464,6 +497,10 @@ func probeTCP(ctx context.Context, cfg config.Config) Stage {
 	}
 }
 
+// --- Stage 3: TLS Inspection ---
+
+// probeTLS performs a TLS handshake over dialTarget and inspects negotiated version,
+// cipher suite, SANs, and certificate validity window (even when --insecure is set).
 func probeTLS(ctx context.Context, cfg config.Config) Stage {
 	start := time.Now()
 	target := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.EffectivePort()))
@@ -531,6 +568,7 @@ func probeTLS(ctx context.Context, cfg config.Config) Stage {
 		details["not_before"] = leaf.NotBefore.UTC().Format(time.RFC3339)
 		details["not_after"] = leaf.NotAfter.UTC().Format(time.RFC3339)
 		details["days_remaining"] = fmt.Sprintf("%d", daysLeft)
+		// Check validity window even when --insecure bypassed chain verification.
 		if now.Before(leaf.NotBefore) {
 			status = "fail"
 			hint = fmt.Sprintf("Server certificate is not yet valid until %s (check clock skew)", leaf.NotBefore.UTC().Format(time.RFC3339))
@@ -556,6 +594,10 @@ func probeTLS(ctx context.Context, cfg config.Config) Stage {
 	}
 }
 
+// --- Stage 4: Auth & Shell Open/Close ---
+
+// probeAuthShell validates local Kerberos/CredSSP/NTLM settings and performs a
+// read-only WinRM CreateShell + Close handshake with zero command execution.
 func probeAuthShell(ctx context.Context, cfg config.Config, logger *slog.Logger) Stage {
 	start := time.Now()
 	details := map[string]string{"auth": string(cfg.Auth)}
@@ -660,7 +702,7 @@ func probeAuthShell(ctx context.Context, cfg config.Config, logger *slog.Logger)
 			DurationMS: dur,
 			Details:    details,
 			Error:      transport.RedactSecrets(err.Error(), cfg.Password, cfg.Proxy),
-			Hint:       authHint(cfg),
+			Hint:       transport.DiagnoseAuthError(err, cfg.Auth),
 		}
 	}
 
@@ -674,18 +716,7 @@ func probeAuthShell(ctx context.Context, cfg config.Config, logger *slog.Logger)
 	}
 }
 
-func authHint(cfg config.Config) string {
-	switch cfg.Auth {
-	case config.AuthKerberos:
-		return "Check KDC reachability (TCP/UDP 88), clock skew, SPN registration, and krb5.conf"
-	case config.AuthCredSSP:
-		return "Verify CredSSP is enabled on the target and check --credssp-min-version"
-	case config.AuthCert:
-		return "Verify the client certificate is mapped to an account and trusted on the target"
-	default:
-		return "Verify credentials, WinRM auth configuration, and AllowUnencrypted/HTTPS settings"
-	}
-}
+// --- Output Formatters ---
 
 // FormatText writes a human-readable diagnostic report to w.
 func FormatText(w io.Writer, r Report) error {

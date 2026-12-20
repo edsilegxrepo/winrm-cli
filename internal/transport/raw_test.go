@@ -1,3 +1,12 @@
+// Test strategy:
+//   - Verifies LimitedBuffer UTF-8-safe truncation/draining, RawClient full
+//     WS-Man RPC lifecycle and error wrapping, and Run/RunOnShellStdinStrict
+//     behavior including shell reuse and strict stdin error propagation.
+//   - Uses an in-process httptest.Server emulating SOAP WS-Man endpoints and
+//     t.TempDir() for missing-CA error checks; no external network access.
+//   - Key edge cases: multi-byte emoji/euro boundary cuts, invalid continuation
+//     bytes, HTTP 503 on first Send, and NTLM/CredSSP client construction.
+//   - Platform notes: OS-independent.
 package transport
 
 import (
@@ -18,6 +27,8 @@ import (
 
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 )
+
+// --- LimitedBuffer ---
 
 func TestLimitedBufferWriteEdgeCases(t *testing.T) {
 	// Unlimited when Max <= 0.
@@ -59,6 +70,10 @@ func TestLimitedBufferWriteEdgeCases(t *testing.T) {
 	}
 }
 
+// --- Mock WS-Man Server ---
+
+// newRawMockServer serves minimal WS-Man SOAP responses and optionally fails
+// the first shell/Send call with HTTP 503 to verify error surfacing.
 func newRawMockServer(t *testing.T, failSendOnce bool) (*httptest.Server, *int) {
 	t.Helper()
 	var (
@@ -110,6 +125,8 @@ func newRawMockServer(t *testing.T, failSendOnce bool) (*httptest.Server, *int) 
 	t.Cleanup(srv.Close)
 	return srv, &signalHits
 }
+
+// --- RawClient & Strict Stdin ---
 
 func TestRawClientLifecycleAndErrors(t *testing.T) {
 	srv, signals := newRawMockServer(t, true)

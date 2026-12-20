@@ -1,3 +1,9 @@
+// Batch command parsing and sequential WinRM shell execution.
+//
+// ParseCommands splits sanitized script text into bounded executable command lines
+// (ignoring blank and `#` comment lines). RunBatch and RunBatchWithOptions dispatch
+// those commands sequentially over a single WinRM shell, capturing bounded output in
+// JSON mode and stopping on the first error, non-zero exit code, or cancellation.
 package script
 
 import (
@@ -12,6 +18,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 	"github.com/masterzen/winrm"
 )
+
+// --- Batch Limits and Result Types ---
 
 const (
 	// MaxBatchCommands caps the number of executable commands in one batch script.
@@ -47,6 +55,8 @@ type BatchResult struct {
 	DurationMS int64                `json:"duration_ms"`
 }
 
+// --- Command Parsing ---
+
 // ParseCommands extracts executable commands from sanitized script text,
 // skipping blank lines and `#` comment lines, enforcing line-length and count caps.
 func ParseCommands(content string) ([]string, error) {
@@ -71,6 +81,8 @@ func ParseCommands(content string) ([]string, error) {
 	return cmds, nil
 }
 
+// --- Batch Execution ---
+
 // RunBatch executes commands sequentially over a single WinRM shell (creating one
 // unless shellID is provided; reused shells are never closed). It stops on the
 // first non-zero exit code, error, or context cancellation.
@@ -86,8 +98,10 @@ func RunBatchWithOptions(ctx context.Context, client *winrm.Client, shellID stri
 		err   error
 	)
 	if shellID != "" {
+		// Reuse caller-owned shell without creating or deleting it.
 		shell = client.NewShell(shellID)
 	} else {
+		// Retry transient failures only when creating a new shell for this batch.
 		err = transport.DoWithRetry(ctx, retries, 250*time.Millisecond, logger, "batch_create_shell", func() error {
 			var serr error
 			shell, serr = client.CreateShell()
@@ -117,6 +131,7 @@ func RunBatchWithOptions(ctx context.Context, client *winrm.Client, shellID stri
 		errW := stderr
 		var obuf, ebuf *transport.LimitedBuffer
 		if captureOutput {
+			// Cap captured stdout/stderr per command to avoid unbounded JSON memory growth.
 			obuf = &transport.LimitedBuffer{Max: MaxBatchCaptureBytes}
 			ebuf = &transport.LimitedBuffer{Max: MaxBatchCaptureBytes}
 			outW = obuf

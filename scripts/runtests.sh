@@ -47,13 +47,9 @@ resolve_caller_path() {
 
 COV_FILE="$(mktemp)"
 COV_GO_PATH="$(to_go_path "$COV_FILE")"
-E2E_BIN=""
 
 cleanup() {
   rm -f "$COV_FILE"
-  if [[ -n "$E2E_BIN" ]]; then
-    rm -f "$E2E_BIN"
-  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -130,15 +126,6 @@ if [[ "$RUN_E2E" == "1" ]]; then
   printf '==> [E2E ] running scripts/e2e_winrm.sh\n'
   if [[ -n "${BIN:-}" ]]; then
     BIN="$(resolve_caller_path "$BIN")"
-  else
-    E2E_BIN="$(mktemp)"
-    if [[ "$HOST_GOOS" == "windows" ]]; then
-      E2E_BIN_EXE="${E2E_BIN}.exe"
-      mv -f "$E2E_BIN" "$E2E_BIN_EXE"
-      E2E_BIN="$E2E_BIN_EXE"
-    fi
-    go build -buildvcs=false -trimpath -o "$(to_go_path "$E2E_BIN")" ./cmd/winrm-cli
-    BIN="$E2E_BIN"
   fi
-  BIN="$BIN" CREDSSP_INSECURE="${CREDSSP_INSECURE:-1}" bash "$REPO_ROOT/scripts/e2e_winrm.sh"
+  BIN="${BIN:-}" CREDSSP_INSECURE="${CREDSSP_INSECURE:-1}" bash "$REPO_ROOT/scripts/e2e_winrm.sh"
 fi

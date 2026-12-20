@@ -1,3 +1,11 @@
+// file.go handles hardened loading and merging of JSON configuration files and
+// WINRM_* environment variables into Config.
+//
+// Precedence order (lowest to highest):
+//  1. Defaults() baseline values
+//  2. ApplyFile(fc) from a strict 0600 / private-ACL JSON config file
+//  3. ApplyEnv() from WINRM_* environment variables
+//  4. Explicit CLI flags (applied by the caller)
 package config
 
 import (
@@ -15,6 +23,9 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/fsutil"
 )
 
+// --- File Schema and Limits ---
+
+// maxConfigBytes caps the JSON config file size to bound memory usage during loading.
 const maxConfigBytes = 64 * 1024
 
 // FileConfig defines allowed JSON configuration file keys.
@@ -54,6 +65,8 @@ type FileConfig struct {
 	Retries           *int    `json:"retries"`
 }
 
+// --- Hardened File Loading ---
+
 // LoadFile reads a strict 0600 JSON configuration file using os.Root,
 // rejecting symlinks, non-regular files, group/other permissions, and unknown fields.
 func LoadFile(path string) (FileConfig, error) {
@@ -64,6 +77,8 @@ func LoadFile(path string) (FileConfig, error) {
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("resolve config path %q: %w", path, err)
 	}
+	// Use os.OpenRoot anchored at the parent directory so traversal stays confined
+	// and avoids following directory symlinks outside the resolved base path.
 	root, err := os.OpenRoot(filepath.Dir(absPath))
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("open config directory: %w", err)
@@ -95,6 +110,8 @@ func LoadFile(path string) (FileConfig, error) {
 	defer func() { _ = f.Close() }()
 
 	// Re-verify opened fd metadata to close any TOCTOU window.
+	// Checking the open file descriptor ensures the file was not swapped
+	// (e.g., replaced with a symlink, FIFO, or relaxed-mode file) between Lstat and Open.
 	finfo, err := f.Stat()
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("stat opened config %q: %w", path, err)
@@ -106,6 +123,7 @@ func LoadFile(path string) (FileConfig, error) {
 		return FileConfig{}, err
 	}
 
+	// Read at most maxConfigBytes+1 so growth between Stat and Read is still detected.
 	raw, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %q: %w", path, err)
@@ -114,6 +132,7 @@ func LoadFile(path string) (FileConfig, error) {
 		return FileConfig{}, fmt.Errorf("config %q exceeds size limit of %d bytes", path, maxConfigBytes)
 	}
 
+	// Reject unknown fields (including plaintext "password") and any trailing JSON tokens.
 	var fc FileConfig
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -130,11 +149,16 @@ func LoadFile(path string) (FileConfig, error) {
 	return fc, nil
 }
 
+// --- Layering Helpers ---
+
+// applyPtr copies *src into *dst only when src is non-nil, preserving lower-precedence values.
 func applyPtr[T any](src *T, dst *T) {
 	if src != nil {
 		*dst = *src
 	}
 }
+
+// --- Config File Application ---
 
 // ApplyFile overlays non-nil fields from fc onto c (lowest precedence above defaults).
 func (c *Config) ApplyFile(fc FileConfig) error {
@@ -149,6 +173,7 @@ func (c *Config) ApplyFile(fc FileConfig) error {
 	applyPtr(fc.PasswordEnv, &c.PasswordEnv)
 	applyPtr(fc.EncryptedPassword, &c.EncryptedPassword)
 	applyPtr(fc.MasterKeyFile, &c.MasterKeyFile)
+	// Treat blank master_key_env strings in JSON as unset so they do not shadow default key resolution.
 	if fc.MasterKeyEnv != nil && strings.TrimSpace(*fc.MasterKeyEnv) != "" {
 		c.MasterKeyEnv = strings.TrimSpace(*fc.MasterKeyEnv)
 		c.MasterKeyEnvSet = true
@@ -189,6 +214,8 @@ func (c *Config) ApplyFile(fc FileConfig) error {
 	applyPtr(fc.Retries, &c.Retries)
 	return nil
 }
+
+// --- Environment Variable Application ---
 
 // ApplyEnv overlays WINRM_* environment variables onto c (higher precedence than config file,
 // lower than explicit CLI flags).
@@ -253,6 +280,8 @@ func (c *Config) ApplyEnv() error {
 			c.EnvPasswordSet = true
 		}
 	}
+	// Preserve key-source precedence: an explicit WINRM_MASTER_KEY_FILE clears a
+	// config-file master_key_env unless WINRM_MASTER_KEY_ENV is also provided.
 	envKeyFile, hasEnvKeyFile := get("WINRM_MASTER_KEY_FILE")
 	envKeyEnv, hasEnvKeyEnv := get("WINRM_MASTER_KEY_ENV")
 	if hasEnvKeyFile {

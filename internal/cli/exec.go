@@ -1,3 +1,6 @@
+// Implementation of the exec and check subcommands, handling remote command
+// execution (raw commands, PowerShell wrapping, and sanitized --ps-file scripts),
+// bounded JSON output capture, and read-only connectivity/secret diagnostics.
 package cli
 
 import (
@@ -12,6 +15,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/script"
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 )
+
+// --- Constants & Output Types ---
 
 // DefaultMaxJSONCaptureBytes caps stdout/stderr buffered per command under --json
 // to prevent unbounded memory growth while continuing to drain remote output.
@@ -29,8 +34,13 @@ type ExecResult struct {
 	Truncated  bool   `json:"truncated,omitempty"`
 	DurationMS int64  `json:"duration_ms"`
 	Error      string `json:"error,omitempty"`
+	Hint       string `json:"hint,omitempty"`
 }
 
+// --- exec Subcommand ---
+
+// runExec parses exec flags, optionally loads and pins a local --ps-file script,
+// executes the command over transport.Run, and emits streaming text or bounded JSON.
 func runExec(ctx context.Context, args []string, opts Options) error {
 	fs, cfg, helpShown, err := parseWithPrecedence("exec", args, opts, true, func(fs *flag.FlagSet, c *config.Config) {
 		fs.BoolVar(&c.PowerShell, "powershell", false, "Wrap command via winrm.Powershell (UTF-16LE -EncodedCommand)")
@@ -49,12 +59,16 @@ func runExec(ctx context.Context, args []string, opts Options) error {
 		cfg.Args = pos[1:]
 	}
 
+	// Non-TTY stdin is treated as forwarded command input, which prevents
+	// simultaneously using --master-key-file - to read a decryption key from stdin.
 	cfg.StdinConsumed = opts.Stdin != nil && !opts.StdinIsTTY
 	cfg, err = validateAndResolve(ctx, cfg, opts.Stderr, true)
 	if err != nil {
 		return err
 	}
 
+	// Load and sanitize --ps-file after config validation; a SHA-256 mismatch
+	// maps to ExitIntegrity rather than ExitUsage.
 	if cfg.PSFile != "" {
 		loaded, err := script.LoadPSFile(cfg.PSFile, script.LoadOptions{
 			RootDir:        cfg.ScriptRoot,
@@ -75,6 +89,8 @@ func runExec(ctx context.Context, args []string, opts Options) error {
 	start := time.Now()
 
 	if cfg.JSON {
+		// Buffer stdout and stderr separately with UTF-8-safe truncation so the
+		// remote command can finish draining without exhausting local memory.
 		outBuf := &transport.LimitedBuffer{Max: DefaultMaxJSONCaptureBytes}
 		errBuf := &transport.LimitedBuffer{Max: DefaultMaxJSONCaptureBytes}
 		exitCode, runErr := transport.Run(ctx, cfg, opts.Stdin, opts.StdinIsTTY, outBuf, errBuf, logger)
@@ -93,6 +109,9 @@ func runExec(ctx context.Context, args []string, opts Options) error {
 			res.Error = redactErr(runErr, cfg).Error()
 			classCode, classLabel := transport.ClassifyError(runErr)
 			res.ErrorCode = classLabel
+			if classCode == config.ExitAuth {
+				res.Hint = transport.DiagnoseAuthError(runErr, cfg.Auth)
+			}
 			if res.ExitCode == 0 {
 				res.ExitCode = classCode
 			}
@@ -102,6 +121,8 @@ func runExec(ctx context.Context, args []string, opts Options) error {
 		if err := writeJSON(opts.Stdout, res); err != nil {
 			return &config.ExitError{Code: config.ExitLocalIO, Err: err}
 		}
+		// Return ExitError without a message because the error and hint are
+		// already serialized inside the JSON payload written to stdout.
 		if res.ExitCode != 0 {
 			return &config.ExitError{Code: res.ExitCode}
 		}
@@ -114,7 +135,7 @@ func runExec(ctx context.Context, args []string, opts Options) error {
 		if exitCode != 0 {
 			code = exitCode
 		}
-		return &config.ExitError{Code: code, Err: redactErr(runErr, cfg)}
+		return &config.ExitError{Code: code, Err: wrapAuthHint(runErr, cfg, code)}
 	}
 	if exitCode != 0 {
 		return &config.ExitError{Code: exitCode}
@@ -122,6 +143,11 @@ func runExec(ctx context.Context, args []string, opts Options) error {
 	return nil
 }
 
+// --- check Subcommand ---
+
+// runCheck runs read-only diagnostic probes (secrets, DNS, TCP, TLS, auth/shell)
+// and emits either text or JSON output. Secret-resolution failures are reported as
+// a structured stage failure rather than aborting before report emission.
 func runCheck(ctx context.Context, args []string, opts Options) error {
 	fs, cfg, helpShown, err := parseWithPrecedence("check", args, opts, false, nil)
 	if err != nil || helpShown {
@@ -143,6 +169,8 @@ func runCheck(ctx context.Context, args []string, opts Options) error {
 		defer cancel()
 	}
 
+	// Emit a structured secrets-stage failure report (skipping network stages)
+	// when secret decryption or master-key loading fails.
 	resolvedCfg, err := cfg.ResolveSecrets(ctx)
 	if err != nil {
 		if probe.IsSecretError(err) {
@@ -169,6 +197,7 @@ func runCheck(ctx context.Context, args []string, opts Options) error {
 	return nil
 }
 
+// emitProbeReport formats report to opts.Stdout as JSON or human-readable text.
 func emitProbeReport(opts Options, asJSON bool, report probe.Report) error {
 	if asJSON {
 		return writeJSON(opts.Stdout, report)

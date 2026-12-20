@@ -3,7 +3,7 @@
 Comprehensive reference for the automated unit/mock test suite, static quality gates, code coverage policy, and live Windows end-to-end (E2E) integration test suite for `github.com/edsilegxrepo/winrm-cli`.
 
 > **Coverage gate:** Total statement coverage must be **≥ 80.0%** (enforced by `scripts/runtests.sh` via `MIN_COVERAGE`).  
-> **Current verified baselines (`go1.27.5`, `-race`):** **Linux/WSL `82.8%` total** · **Native Windows `80.0%` total** — all 10 `internal/*` packages pass on **both** platforms (live Windows VM E2E: `20 passed, 0 failed, 1 skipped`).
+> **Current verified baselines (`go1.27.5`, `-race`):** **Linux/WSL `83.0%` total** · **Native Windows `80.3%` total** — all 10 `internal/*` packages pass on **both** platforms (live Windows VM E2E: `20 passed, 0 failed, 1 skipped`).
 
 ---
 
@@ -95,7 +95,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **Go toolchain** | **Go 1.27+** (tested with `go1.27.5 linux/amd64`) | Required by `go.mod` (`go 1.27`). |
 | **C compiler (`gcc`/WSL)** | Required for `go test -race` | Without `CGO_ENABLED=1`, `scripts/runtests.sh` warns and skips `-race`. |
-| **Shell / CLI utilities** | `bash`, `awk`, `mktemp`, `openssl`, `cmp` | Used by `scripts/runtests.sh` and `scripts/e2e_winrm.sh`; `python3` optional for strict JSON checks. |
+| **Shell / CLI utilities** | `bash`, `jq`, `awk`, `mktemp`, `openssl`, `cmp` | Used by `scripts/runtests.sh` and `scripts/e2e_winrm.sh` (`jq` is required for E2E JSON config generation and assertions). |
 | **Optional linters** | `golangci-lint`, `staticcheck`, `gosec`, `nilness`, `shellcheck`, `gofumpt` | Skipped with `[SKIP]` unless `REQUIRE_LINT=1`. Checked in `PATH` and `/u01/tools/`. |
 | **Live E2E Windows VM** | Windows Server 2022/2025 or Windows 10/11 Pro/Enterprise | Reachable on TCP `5985` / `5986`; configure with **Windows PowerShell 5.1 (`powershell.exe`)**, **not** `pwsh.exe`. |
 | **Clock sync** | `< 5 min` skew between Linux and Windows | Required for client cert validity (`CERT_TRUST_IS_NOT_TIME_VALID`) and Kerberos. |
@@ -115,7 +115,7 @@ sequenceDiagram
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `BIN` | `./bin/winrm-cli` | Path to compiled `winrm-cli` binary (override when built outside repo via `BIN_DIR`). |
+| `BIN` | *(auto-built temp binary)* | Optional path to compiled `winrm-cli` binary; auto-built into temp dir and removed on exit when unset. |
 | `HOST` | `192.168.200.43` | Target Windows IP or hostname. |
 | `TLS_NAME` | `CS-MAIN-VM208` *(when `HOST` is default)* | `--tls-server-name` override for TLS SAN/SNI. |
 | `CA` | `test/winrm-ca.crt` | PEM CA/server certificate (fetched in `docs/E2E_HOWTO.md` Step 4). |
@@ -137,7 +137,7 @@ sequenceDiagram
 - **Lab hosts only for E2E setup:** `scripts/winrm_env_setup.ps1` enables Basic/CredSSP, sets `LocalAccountTokenFilterPolicy = 1` on workgroup hosts, and trusts a self-signed client cert in `LocalMachine\Root`. Never run on production hosts.
 - **Kerberos requires AD:** Cannot be verified on a workgroup VM; reported as `skipped` unless `KRB_HOST` + `KRB_CCACHE`/`KRB_REALM` are supplied.
 - **Native Windows unit-test caveats:** See Section 9 (`Maintenance and Troubleshooting`) for `F:\TEMP` inherited NTFS ACLs and unprivileged symlink restrictions on native Windows hosts.
-- **Artifacts stay outside the repo:** `Makefile` delegates to `build_go.sh` and emits binaries to `BIN_DIR` (default `../bin` relative to the workspace `code/` root). Pass `BIN=/path/to/winrm-cli` to `scripts/e2e_winrm.sh` when the binary lives outside `./bin/`.
+- **Artifacts stay outside the repo:** `Makefile` delegates to `build_go.sh` and emits binaries to `BIN_DIR` (default `../bin` relative to the workspace `code/` root). `make e2e` / `scripts/e2e_winrm.sh` auto-builds a temp binary when `BIN` is unset; pass `BIN=/path/to/winrm-cli` to test a specific prebuilt binary.
 - **Ignored lab files:** `test/` (certs, keys, scratch files) and `*.prof` are listed in `.gitignore` and must never be committed.
 
 ---
@@ -154,8 +154,9 @@ winrm-cli/
 │   │   ├── certgen.go
 │   │   └── certgen_test.go               # 6 test functions (ECDSA, RSA, validation, file perms, UPN)
 │   ├── cli/
-│   │   ├── cli.go / exec.go / flags.go / gencert.go / script.go / transfer.go
-│   │   ├── cli_test.go                   # 10 test functions (subcommands, JSON, exit codes, parity)
+│   │   ├── cli.go / encrypt_secret.go / exec.go / flags.go / gencert.go / script.go / transfer.go
+│   │   ├── cli_test.go                   # 11 test functions (subcommands, JSON, exit codes, hints, parity)
+│   │   ├── encrypt_secret_test.go        # 3 test functions (encrypt-secret, key precedence, check report)
 │   │   └── transfer_test.go              # 4 test functions (formatting, version, transfer/script CLI)
 │   ├── completion/
 │   │   ├── completion.go
@@ -163,14 +164,16 @@ winrm-cli/
 │   ├── config/
 │   │   ├── config.go / exit.go / file.go
 │   │   ├── config_test.go                # 8 test functions (ports, CCache/SPN, validation matrix, HTTPS)
-│   │   └── file_test.go                  # 1 test function (0600, symlink, password rejection, env override)
+│   │   ├── file_test.go                  # 1 test function (0600, symlink, password rejection, env override)
+│   │   └── secrets_config_test.go        # 4 test functions (encrypted fields, proxy rules, precedence, AAD)
 │   ├── fsutil/
 │   │   ├── path.go / perm_unix.go / perm_windows.go / sync_unix.go / sync_windows.go
 │   │   ├── path_test.go                  # 6 test functions (ConfinePath, RandomHex8, atomic writes/rollback)
 │   │   └── perm_unix_test.go             # 1 test function (//go:build !windows: 0600/0022 checks & restrict)
 │   ├── probe/
 │   │   ├── probe.go
-│   │   └── probe_test.go                 # 12 test functions (HTTPS, closed port, proxy, TLS, Kerberos, hints)
+│   │   ├── probe_test.go                 # 12 test functions (HTTPS, closed port, proxy, TLS, Kerberos, hints)
+│   │   └── secrets_hint_test.go          # 1 test function (SecretHint, IsSecretError, SecretFailureReport)
 │   ├── script/
 │   │   ├── batch.go / loader.go
 │   │   ├── batch_test.go                 # 3 test functions (ParseCommands, single/reused shell, UTF-8 buffer)
@@ -189,17 +192,18 @@ winrm-cli/
 │   │   ├── parallel_test.go              # 3 test functions (concurrency bounds, parallel download/retry/errors)
 │   │   └── transfer_test.go              # 7 test functions (path literal, chunking, streaming, retries, raw)
 │   └── transport/
-│       ├── classify.go / limited_buffer.go / raw.go / transport.go
+│       ├── auth_diag.go / classify.go / limited_buffer.go / raw.go / transport.go
+│       ├── auth_diag_test.go             # 1 test function (NTSTATUS, Kerberos, TLS/cert, HTTP 401/403 hints)
 │       ├── classify_test.go              # 3 test functions (ClassifyError, RedactSecrets, shift guard)
 │       ├── raw_test.go                   # 3 test functions (LimitedBuffer, RawClient lifecycle, strict stdin)
 │       └── transport_test.go             # 13 test functions (decorators, params, TLS, retry, streaming, timeout)
 └── scripts/
-    ├── runtests.sh                           # Portable vet + race + coverage (>=80%) + linters + optional E2E
+    ├── runtests.sh                       # Portable vet + race + coverage (>=80%) + linters + optional E2E
     ├── e2e_winrm.sh                      # 21-scenario live Windows E2E & benchmark suite
     └── winrm_env_setup.ps1               # Windows PowerShell 5.1 lab VM provisioning script
 ```
 
-**Totals:** 23 `*_test.go` files, **102 Go test functions**, 1 portable CI runner (`scripts/runtests.sh`), and 21 live E2E scenarios (`scripts/e2e_winrm.sh`).
+**Totals:** 24 `*_test.go` files, **104 Go test functions**, 1 portable CI runner (`scripts/runtests.sh`), and 21 live E2E scenarios (`scripts/e2e_winrm.sh`).
 
 ---
 
@@ -229,6 +233,7 @@ winrm-cli/
 | `internal/cli` | `TestResolveVersionAndCompletion` | Tests `ResolveVersion` fallback order and `completion` subcommand execution. | **PASS:** Injected version overrides fallback; completion emits valid script. **FAIL:** Wrong version or error. |
 | `internal/cli` | `TestRunTransferSubcommands` | Runs `upload` and `download` CLI flows (text and JSON) against mock server. | **PASS:** Verified transfer results, SHA-256 match, clean exit. **FAIL:** I/O, verification, or exit mismatch. |
 | `internal/cli` | `TestRunScriptJSONAndExitCodes` | Runs `script --json` including traversal rejection and SHA-256 pin mismatch. | **PASS:** JSON schema valid; exact exit codes (`2`/`7`/remote). **FAIL:** Wrong exit code or schema. |
+| `internal/cli` | `TestWrapAuthHint` | Ensures `wrapAuthHint` appends decoded auth hints on `ExitAuth`, redacts secrets, leaves non-auth errors untouched, and defers `secrets.ErrKeyAuth`. | **PASS:** Contains `STATUS_ACCOUNT_LOCKED_OUT` and `[REDACTED]`; no leak or spurious hint. **FAIL:** Leak, missing hint, or wrong deferral. |
 | `internal/cli` | `TestEncryptSecretSubcommand`, `TestValidateAndResolveMasterKeyPrecedenceAndExitCodes`, `TestCheckSecretFailureReportJSONAndText` | Verifies `encrypt-secret` stdin/TTY/`--aad`/empty/collision errors, master-key precedence, `--json --debug` no-leak, and `check` structured `secrets` failure report (`5`/`7`/`8`). | **PASS:** Exact exit codes, canonical AAD round-trip, zero secret leakage. **FAIL:** Wrong exit code, leak, or bad precedence. |
 | `internal/completion` | `TestGenerateAllShells` | Tests `bash`, `zsh`, `fish` completion output for all subcommands/key flags plus unsupported `powershell` rejection. | **PASS:** Header, all 7 subcommands, and 9 key flags present; `powershell` returns error. **FAIL:** Missing token or accepted invalid shell. |
 | `internal/config` | `TestEffectivePortAndProto` | Checks HTTP (`5985`), HTTPS (`5986`), and explicit port override logic. | **PASS:** Exact port and protocol returned for each mode. **FAIL:** Wrong default port/proto. |
@@ -284,7 +289,8 @@ winrm-cli/
 | `internal/transfer` | `TestUploadAndDownloadRetries` | Injects transient `503` failures during upload/download `Command` step. | **PASS:** Succeeds after retry with verified payload. **FAIL:** Fails on first transient error. |
 | `internal/transfer` | `TestStreamingDownloadVerifiedAndGuards` | End-to-end mock streaming download with SHA-256 check and overwrite/size guards. | **PASS:** Verified output bytes; guards reject unsafe overwrite/oversize. **FAIL:** Hash mismatch or bypassed guard. |
 | `internal/transfer` | `TestRawClientUploadAndDownload` | Full upload + download round-trip via `transport.RawClient` against mock server. | **PASS:** Exact payload and SHA-256 match in both directions. **FAIL:** Corruption or protocol error. |
-| `internal/transport` | `TestClassifyError` | Maps 14 error types (`nil`, deadline, cancel, WS-Man fault, x509, TLS string, integrity, 401, krb5, credssp net timeout, DNS, conn refused, `os.ErrPermission`, fallback) to exit codes/labels. | **PASS:** All 14 match exact `(code, label)` tuple. **FAIL:** Misclassified exit code/label. |
+| `internal/transport` | `TestDiagnoseAuthError` | Verifies `DiagnoseAuthError` across 15 NTSTATUS codes (CredSSP), 7 Kerberos KDC/AP codes, client-cert/TLS errors, HTTP `401` vs `403`, `secrets.*` deferral, and per-auth fallbacks. | **PASS:** Every case returns the expected diagnostic hint (or empty string for `secrets.*`). **FAIL:** Missing/wrong hint or unexpected deferral. |
+| `internal/transport` | `TestClassifyError` | Maps 18 error types (`nil`, deadline, cancel, WS-Man fault, x509, TLS string, integrity, 401, krb5, credssp net timeout, DNS, conn refused, `os.ErrPermission`, `secrets.*` sentinels incl. substring precedence, fallback) to exit codes/labels. | **PASS:** All 18 match exact `(code, label)` tuple. **FAIL:** Misclassified exit code/label. |
 | `internal/transport` | `TestRedactSecrets` | Verifies raw and URL-encoded proxy credentials are replaced with `[REDACTED]`. | **PASS:** Neither raw nor `%21`-encoded secret appears. **FAIL:** Any secret substring leaks. |
 | `internal/transport` | `TestDoWithRetryShiftGuard` | Passes `maxRetries=100` to ensure bit-shift overflow cannot collapse backoff delay to zero. | **PASS:** Hits context deadline instead of spinning instantaneously. **FAIL:** Zero-delay spin or panic. |
 | `internal/transport` | `TestLimitedBufferWriteEdgeCases` | Tests unlimited (`Max<=0`), ASCII cut, 4-byte emoji cut, 3-byte euro cut, invalid continuation bytes, and draining writes. | **PASS:** Exact UTF-8-safe truncated output and drain writes return no error. **FAIL:** Broken rune or write error. |
@@ -304,9 +310,9 @@ winrm-cli/
 | `internal/transport` | `TestApplyCmdTimeout` | Verifies `--cmd-timeout` context deadline derivation. | **PASS:** Deadline matches configured timeout (or unchanged when disabled). **FAIL:** Wrong/missing deadline. |
 | `internal/transport` | `TestCopyStreamPropagatesNonEOFReadError` | Injects non-EOF read error into stream copy helper. | **PASS:** Read error returned verbatim. **FAIL:** Swallowed read error. |
 
-### 5.2 Live Windows E2E Integration & Stress Suite (`scripts/e2e_winrm.sh` — 20 Scenarios)
+### 5.2 Live Windows E2E Integration & Stress Suite (`scripts/e2e_winrm.sh` — 21 Scenarios)
 
-Expected workgroup result (default `BENCH_MB=16`): **`19 passed, 0 failed, 1 skipped`** (`20/20` on an AD domain-joined Kerberos target).
+Expected workgroup result (default `BENCH_MB=16`): **`20 passed, 0 failed, 1 skipped`** (`21/21` on an AD domain-joined Kerberos target). Test #1 fails fast on exit `5` (`auth`) to avoid firing ~15 more requests and triggering Windows account lockout (`STATUS_ACCOUNT_LOCKED_OUT`).
 
 | Logical Group | Test Name | Technical Purpose / Description | Success Criteria (PASS / FAIL) |
 | :--- | :--- | :--- | :--- |
@@ -336,26 +342,29 @@ Expected workgroup result (default `BENCH_MB=16`): **`19 passed, 0 failed, 1 ski
 
 ## 6. Code Coverage Report
 
-**Measured:** `2026-12-19` via `bash scripts/runtests.sh` (`-race -trimpath -buildvcs=false`) on **`go1.27.5`** — **Linux/WSL (`82.8%`)** and **Native Windows Git Bash (`80.0%`)**  
+**Measured:** `2026-12-19` via `bash scripts/runtests.sh` (`-race -trimpath -buildvcs=false`) on **`go1.27.5`** — **Linux/WSL (`83.0%`)** and **Native Windows Git Bash (`80.3%`)**  
 **Policy:** **≥ 80.0% total statement coverage required** (enforced by `scripts/runtests.sh`).
 
 | Package | Linux / WSL (`-race`) | Native Windows (`-race`) | Gate | Notes |
 | :--- | :---: | :---: | :---: | :--- |
 | `github.com/edsilegxrepo/winrm-cli/cmd/winrm-cli` | `0.0%` | `0.0%` | N/A *(entrypoint)* | Thin OS signal/TTY wrapper delegating to `internal/cli.RunWithOptions`. |
 | `github.com/edsilegxrepo/winrm-cli/internal/certgen` | **`82.0%`** | **`81.3%`** | PASS | ECDSA/RSA generation, perms/NTFS DACL, symlink/hardlink guards. |
-| `github.com/edsilegxrepo/winrm-cli/internal/cli` | **`82.4%`** | **`82.4%`** | PASS | Subcommands (incl. `encrypt-secret`), JSON output, flags, completion parity. |
+| `github.com/edsilegxrepo/winrm-cli/internal/cli` | **`82.7%`** | **`82.7%`** | PASS | Subcommands (incl. `encrypt-secret`), JSON output, `wrapAuthHint`, completion parity. |
 | `github.com/edsilegxrepo/winrm-cli/internal/completion` | **`100.0%`** | **`100.0%`** | PASS | `bash`, `zsh`, `fish`, invalid shell rejection. |
 | `github.com/edsilegxrepo/winrm-cli/internal/config` | **`86.5%`** | **`86.3%`** | PASS | Validation matrix, env/file precedence, encrypted secret/proxy rules. |
 | `github.com/edsilegxrepo/winrm-cli/internal/fsutil` | **`86.1%`** | **`62.1%`** | PASS | `os.Root` confinement, atomic writes, Unix perms / Windows `ReOpenFile` DACL. |
-| `github.com/edsilegxrepo/winrm-cli/internal/probe` | **`81.4%`** | **`81.4%`** | PASS | 4-stage probe + `secrets` failure report, TLS/proxy/Kerberos/hint checks. |
+| `github.com/edsilegxrepo/winrm-cli/internal/probe` | **`81.4%`** | **`81.1%`** | PASS | 4-stage probe + `secrets` failure report, TLS/proxy/Kerberos/hint checks. |
 | `github.com/edsilegxrepo/winrm-cli/internal/script` | **`89.8%`** | **`89.1%`** | PASS | Batch parsing/execution, BOM/CRLF/bidi/SHA-256, junction/symlink guards. |
 | `github.com/edsilegxrepo/winrm-cli/internal/secrets` | **`90.0%`** | **`90.0%`** | PASS | `secretprotector v0.1.1` adapter, `HostUserAAD`, key precedence, no-leak checks. |
 | `github.com/edsilegxrepo/winrm-cli/internal/testutil` | `0.0%` | `0.0%` | N/A *(test helper)* | Compiler-isolated ACL and junction helpers imported only by `*_test.go`. |
 | `github.com/edsilegxrepo/winrm-cli/internal/transfer` | **`81.4%`** | **`81.4%`** | PASS | Streaming & parallel downloads, retries, abort signals. |
-| `github.com/edsilegxrepo/winrm-cli/internal/transport` | **`84.4%`** | **`84.2%`** | PASS | Decorators, sentinel-first error classification, redaction, timeouts. |
-| **Total (weighted statements)** | **`82.8%`** | **`80.0%`** | **PASS (`≥ 80.0%`)** | All 10 `internal/*` packages pass on both platforms. |
+| `github.com/edsilegxrepo/winrm-cli/internal/transport` | **`85.2%`** | **`85.2%`** | PASS | Decorators, `DiagnoseAuthError`, sentinel-first error classification, redaction, timeouts. |
+| **Total (weighted statements)** | **`83.0%`** | **`80.3%`** | **PASS (`≥ 80.0%`)** | All 10 `internal/*` packages pass on both platforms. |
 
-**Latest live Windows VM E2E (`192.168.200.43`, `2026-12-19`):** `20 passed, 0 failed, 1 skipped` (`Kerberos` skipped on workgroup VM; `16 MiB` upload `8192 KiB/s`, 4-worker parallel download `3276 KiB/s`).
+**Latest live Windows VM E2E (`192.168.200.43`, `2026-12-19`):**
+- **Linux binary (WSL `scripts/e2e_winrm.sh`):** `20 passed, 0 failed, 1 skipped` (`16 MiB` upload `8192 KiB/s`, 4-worker parallel download `3276 KiB/s`).
+- **Windows binary (Cygwin `make e2e` → `winrm-cli.exe`):** `20 passed, 0 failed, 1 skipped` (`16 MiB` upload `8192 KiB/s`, 4-worker parallel download `4096 KiB/s`).
+*(Only `Kerberos` skipped on workgroup VM.)*
 
 ### How to Refresh Coverage Statistics
 
@@ -402,14 +411,14 @@ See [docs/E2E_HOWTO.md](docs/E2E_HOWTO.md) for the complete scripted walkthrough
 1. Build Linux binary (`make build`) and generate ECDSA P-256 client cert (`winrm-cli gencert --cn winrmtest@<WIN_HOST>`).
 2. Provision disposable Windows lab VM using `scripts/winrm_env_setup.ps1` in **Windows PowerShell 5.1 (`powershell.exe`)**.
 3. Export and convert `winrm-ca.cer` (DER) → `test/winrm-ca.crt` (PEM).
-4. Execute `scripts/e2e_winrm.sh` (all 20 scenarios; optionally with `KRB_HOST`/`KRB_CCACHE` or `KRB_REALM` on an AD domain-joined host for `20/20`).
+4. Execute `make e2e` (or `scripts/e2e_winrm.sh`, all 21 scenarios; optionally with `KRB_HOST`/`KRB_CCACHE` or `KRB_REALM` on an AD domain-joined host for `21/21`).
 5. Run stress scenarios from `docs/E2E_HOWTO.md`: `BENCH_MB=100`, concurrency sweep (`1,4,6,8,16`), envelope sweep (`16384,153600,512000`), soak runs (`RUNS=10`), and concurrent multi-client stress (`CLIENTS=4`).
 
 ---
 
 ## 8. How to Run the Tests
 
-### Bash (Linux / WSL / macOS)
+### Bash (Linux / WSL / macOS / Windows Git Bash / Cygwin)
 
 ```bash
 # 1. Recommended full CI gate (vet linux+windows, -race, >=80% coverage, linters)
@@ -418,24 +427,27 @@ bash scripts/runtests.sh
 # 2. Fail if any optional linter is missing
 REQUIRE_LINT=1 bash scripts/runtests.sh
 
-# 3. Makefile shortcut (delegates to build_go.sh --testsuite)
+# 3. Makefile shortcuts
 make test
 make lint    # alias: make vet
+make e2e     # auto-builds temp binary (winrm-cli / .exe), runs all 21 E2E scenarios, cleans up
 
 # 4. Run a single package or test with race detector
 go test -race -v ./internal/transfer -run TestParallelDownload
 
-# 5. Live Windows E2E suite (override BIN if built outside repo via BIN_DIR)
-BIN=../../../bin/winrm-cli \
+# 5. Live Windows E2E with custom target or prebuilt binary (BIN is optional; auto-built if unset)
 HOST=192.168.200.43 \
 TLS_NAME=CS-MAIN-VM208 \
 WINRM_USER=winrmtest \
 CREDSSP_INSECURE=1 \
 BENCH_MB=16 \
-./scripts/e2e_winrm.sh
+make e2e
+
+# Override BIN to test a specific release binary built outside the repo
+BIN=../../../bin/winrm-cli make e2e
 
 # 6. Combined CI gate + full 100 MiB stress E2E
-RUN_E2E=1 BIN=../../../bin/winrm-cli HOST=192.168.200.43 TLS_NAME=CS-MAIN-VM208 \
+RUN_E2E=1 HOST=192.168.200.43 TLS_NAME=CS-MAIN-VM208 \
 WINRM_USER=winrmtest BENCH_MB=100 BENCH_CONCURRENCY=8 \
 bash scripts/runtests.sh
 ```
@@ -443,20 +455,21 @@ bash scripts/runtests.sh
 ### PowerShell (Windows)
 
 ```powershell
-# 1. Recommended: run the authoritative Linux -race + coverage suite via WSL
+# 1. Run full unit + race + coverage + lint suite natively or via WSL
+bash scripts/runtests.sh
 wsl -e bash -lc "cd /mnt/e/data/devel/build/code/public/winrm-cli && bash scripts/runtests.sh"
 
-# 2. Quick coverage check via WSL (no temp file left behind)
-wsl -e bash -lc "cd /mnt/e/data/devel/build/code/public/winrm-cli && go test -race -trimpath -buildvcs=false -coverprofile=/tmp/winrm.cov ./... && go tool cover -func=/tmp/winrm.cov | tail -n 1 && rm -f /tmp/winrm.cov"
+# 2. Run all 21 live E2E scenarios (auto-builds winrm-cli.exe in temp, auto-cleans up; requires jq)
+make e2e
 
-# 3. Cross-compile / vet Windows target natively
+# 3. Or run live E2E using the Linux binary via WSL
+wsl -e bash -lc "cd /mnt/e/data/devel/build/code/public/winrm-cli && make e2e"
+
+# 4. Native Windows unit test run (all 10 internal/* packages pass with -race)
+go test -race -cover -trimpath -buildvcs=false ./...
+
+# 5. Cross-compile / vet natively
 go vet ./...
-
-# 4. Native Windows unit test run (note: ACL/symlink caveats in Section 9)
-go test -cover -trimpath -buildvcs=false ./...
-
-# 5. Run live E2E against a Windows lab VM via WSL
-wsl -e bash -lc "cd /mnt/e/data/devel/build/code/public/winrm-cli && HOST=192.168.200.43 TLS_NAME=CS-MAIN-VM208 WINRM_USER=winrmtest CREDSSP_INSECURE=1 ./scripts/e2e_winrm.sh"
 
 # 6. Provision a disposable Windows lab VM (must use Windows PowerShell 5.1, NOT pwsh.exe)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Temp\winrm_env_setup.ps1 `
@@ -484,7 +497,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Temp\winrm_env_setup.
 | Native Windows `os.Symlink` logs `skipping ... on unprivileged Windows` | Non-elevated Windows accounts without Developer Mode lack `SeCreateSymbolicLinkPrivilege`. | Expected — directory reparse-point checks run via unprivileged `mklink /J` junctions; file symlinks run unconditionally on Linux/WSL. |
 | Native Windows test uses `t.TempDir()` and fails with `NTFS ACL grants access to Authenticated Users` | `%TEMP%` (e.g., `F:\TEMP`) inherits broad `Authenticated Users` ACEs. | Use `testutil.MakePrivateTempDir(t)` (or `MakePrivateTempDirInWD(t, prefix)` for `secretprotector` key files) in new tests. |
 | `scripts/runtests.sh` prints `[WARN] CGO_ENABLED=0 or no C compiler found; running tests without -race` | C compiler (`gcc`/`cc`/`clang`) not in `PATH` or `CGO_ENABLED=0`. | Add `gcc` to `PATH` (e.g., `/opt/rh/gcc-toolset-14/root/usr/bin` on RHEL/WSL) and ensure `CGO_ENABLED=1` to enable `-race`. |
-| `error: binary not found or not executable: ./bin/winrm-cli` | `Makefile` now builds binaries outside the repo into `$BIN_DIR` (via `build_go.sh`). | Pass `BIN=/path/to/winrm-cli` when invoking `scripts/e2e_winrm.sh` (e.g., `BIN=../../../bin/winrm-cli`). |
+| `error: binary not found or not executable: <path>` | Explicitly supplied `BIN=` does not exist or is not executable. | Omit `BIN` to let `make e2e` / `scripts/e2e_winrm.sh` auto-build a temp binary, or pass a valid path (e.g., `BIN=../../../bin/winrm-cli`). |
+| `credssp server returned error code 0xC0000234` (or `HTTP 401` across all password modes while `--auth cert` passes) | Account is locked out (`STATUS_ACCOUNT_LOCKED_OUT`). | Unlock via elevated VM shell (`net user <user> /active:yes` or `Unlock-LocalUser`) or wait for lockout expiry. `e2e_winrm.sh` fails fast on test #1 exit `5` to prevent triggering lockout. |
 | `error: total coverage X% is below target 80.0%` | Uncovered new code dropped weighted statement coverage below `MIN_COVERAGE`. | Inspect uncovered functions with `go tool cover -func=<covfile>` or `-html=<covfile>` and add unit/mock tests. |
 | `Could not load file or assembly 'System.Runtime, Version=10.0.0.0'` | Ran `scripts/winrm_env_setup.ps1` in PowerShell 7 (`pwsh.exe`). | Run with built-in Windows PowerShell 5.1 (`powershell.exe`). |
 | `certificate signed by unknown authority` (E2E) | `test/winrm-ca.crt` is stale after re-running `winrm_env_setup.ps1`. | Re-fetch `C:\Temp\winrm-ca.cer` and re-convert DER → PEM (`openssl x509 -inform DER`). |

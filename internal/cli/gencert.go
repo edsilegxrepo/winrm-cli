@@ -1,3 +1,6 @@
+// Implementation of offline utility subcommands: gencert (self-signed X.509
+// client certificate and 0600 private key generation) and completion (bash, zsh,
+// and fish shell completion script emission).
 package cli
 
 import (
@@ -13,6 +16,11 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 )
 
+// --- gencert Subcommand ---
+
+// runGenCert parses certificate generation flags, validates algorithm and key
+// parameters, generates a self-signed PEM certificate/key pair, and writes both
+// files (refusing overwrites unless --force is set).
 func runGenCert(args []string, stdout io.Writer) error {
 	cfg := certgen.Defaults()
 	fs := flag.NewFlagSet("gencert", flag.ContinueOnError)
@@ -72,6 +80,10 @@ func runGenCert(args []string, stdout io.Writer) error {
 	return nil
 }
 
+// --- completion Subcommand ---
+
+// runCompletion validates the single shell argument and writes the generated
+// completion script for bash, zsh, or fish to stdout.
 func runCompletion(args []string, stdout io.Writer) error {
 	if len(args) != 1 {
 		return &config.ExitError{

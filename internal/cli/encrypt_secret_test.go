@@ -1,3 +1,13 @@
+// Test strategy for encrypt-secret and master-key resolution:
+//   - Verifies v1:gcm encryption round-trips (host/user AAD, explicit --aad,
+//     TTY prompt, nil AAD), flag validation, strict CLI override precedence
+//     between --master-key-file and --master-key-env, exit codes (2, 5, 7, 8),
+//     and structured check failure reports.
+//   - Isolation: generates ephemeral keys per test via libsecsecrets.GenerateKey,
+//     uses t.Setenv, in-memory Options seams, and private temp dirs.
+//   - Key edge cases: stdin collision with --master-key-file -, empty secrets,
+//     wrong key/AAD mismatch, and verifying zero plaintext/key/ciphertext leaks.
+//   - Platform notes: relies on testutil.MakePrivateTempDir for strict config perms.
 package cli
 
 import (
@@ -16,6 +26,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
+
+// --- encrypt-secret Subcommand ---
 
 func TestEncryptSecretSubcommand(t *testing.T) {
 	hexKey, err := libsecsecrets.GenerateKey()
@@ -140,6 +152,8 @@ func TestEncryptSecretSubcommand(t *testing.T) {
 	})
 }
 
+// --- Master-Key Precedence & Leak Prevention ---
+
 func TestValidateAndResolveMasterKeyPrecedenceAndExitCodes(t *testing.T) {
 	dir := testutil.MakePrivateTempDir(t)
 	cfgPath := filepath.Join(dir, "winrm.json")
@@ -238,6 +252,8 @@ func TestValidateAndResolveMasterKeyPrecedenceAndExitCodes(t *testing.T) {
 		t.Fatalf("expected ExitUsage (2) for exec stdin collision, got %v", err)
 	}
 }
+
+// --- check Secret Failure Reporting ---
 
 func TestCheckSecretFailureReportJSONAndText(t *testing.T) {
 	goodKey, err := libsecsecrets.GenerateKey()

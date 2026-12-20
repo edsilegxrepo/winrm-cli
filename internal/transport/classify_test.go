@@ -1,3 +1,12 @@
+// Test strategy:
+//   - Verifies ClassifyError exit-code/label precedence, RedactSecrets scrubbing
+//     for raw and URL-encoded proxy credentials, and DoWithRetry shift-overflow
+//     safety under large retry counts.
+//   - Pure unit tests with synthetic errors and context timeouts (no network).
+//   - Key edge cases: typed secrets.ErrKeyIO beating "access denied"/"integrity"
+//     substrings, CredSSP network timeout classified as ExitNetwork, and
+//     attempt counts > 6 capped cleanly.
+//   - Platform notes: OS-independent.
 package transport
 
 import (
@@ -15,6 +24,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 	"github.com/masterzen/winrm"
 )
+
+// --- Error Classification ---
 
 func TestClassifyError(t *testing.T) {
 	cases := []struct {
@@ -53,6 +64,8 @@ func TestClassifyError(t *testing.T) {
 	}
 }
 
+// --- Secret Redaction ---
+
 func TestRedactSecrets(t *testing.T) {
 	msg := `Post "http://alice:S3cret!@proxy.internal:8080": auth failed with S3cret! and S3cret%21`
 	got := RedactSecrets(msg, "http://alice:S3cret!@proxy.internal:8080")
@@ -60,6 +73,8 @@ func TestRedactSecrets(t *testing.T) {
 		t.Fatalf("secret not redacted: %q", got)
 	}
 }
+
+// --- Retry Backoff Guard ---
 
 func TestDoWithRetryShiftGuard(t *testing.T) {
 	// Ensure large attempt counts cannot shift-overflow into a zero delay.

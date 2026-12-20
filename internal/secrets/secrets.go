@@ -1,6 +1,19 @@
 // Package secrets adapts github.com/edsilegxrepo/secretprotector/pkg/libsecsecrets
 // for winrm-cli, providing strict v1:gcm: prefix enforcement, canonical host/user
 // AAD binding, deterministic master-key precedence, and typed sentinel errors.
+//
+// Core components:
+//   - Options: specifies master-key source (KeyEnv/KeyEnvSet, KeyFile) and optional AAD.
+//   - HostUserAAD: canonicalizes WinRM host and username into case-insensitive AAD bytes.
+//   - Encrypt / Decrypt: resolve the master key, scrub key material on exit, and classify errors.
+//   - Sentinel errors: ErrKeyAuth, ErrKeyIO, and ErrIntegrity for caller-level exit-code mapping.
+//
+// Data flow:
+//  1. Callers pass plaintext or v1:gcm: ciphertext plus Options (never raw master keys).
+//  2. resolveMasterKey picks the key source (explicit KeyEnv -> KeyFile -> DefaultKeyEnv)
+//     and delegates OS security checks and loading to libsecsecrets.ResolveKey.
+//  3. libsecsecrets performs AES-GCM with optional AAD; key buffers are zeroed via defer.
+//  4. Failures preserve context cancellation/deadlines and otherwise wrap into a sentinel error.
 package secrets
 
 import (
@@ -11,6 +24,8 @@ import (
 
 	"github.com/edsilegxrepo/secretprotector/pkg/libsecsecrets"
 )
+
+// --- Constants and Sentinel Errors ---
 
 // DefaultKeyEnv is the default environment variable consulted for the master key.
 const DefaultKeyEnv = libsecsecrets.DefaultKeyEnv
@@ -26,6 +41,8 @@ var (
 	// ErrIntegrity indicates missing v1:gcm: prefix, malformed/unsupported ciphertext, wrong key, or bad AAD.
 	ErrIntegrity = errors.New("secret integrity or format verification failed")
 )
+
+// --- Options and Helpers ---
 
 // Options controls master-key resolution and optional AAD binding.
 // Never pass raw master keys via Options; use KeyFile or KeyEnv only.
@@ -54,6 +71,8 @@ func HostUserAAD(host, username string) []byte {
 	u := strings.ToLower(strings.TrimSpace(username))
 	return []byte("winrm-cli:" + h + ":" + u)
 }
+
+// --- Encryption and Decryption ---
 
 // Encrypt resolves the master key per opts and encrypts plaintext as v1:gcm:<base64>.
 func Encrypt(ctx context.Context, plaintext []byte, opts Options) ([]byte, error) {
@@ -102,6 +121,8 @@ func Decrypt(ctx context.Context, ciphertext string, opts Options) ([]byte, erro
 	return plain, nil
 }
 
+// --- Master Key Resolution ---
+
 // resolveMasterKey delegates key loading and OS security checks (Unix UID/mode;
 // Windows final path, Public/Temp block, Owner SID, and strict NTFS DACL) directly
 // to libsecsecrets.ResolveKey without ever passing a raw CLI key argument.
@@ -117,6 +138,7 @@ func resolveMasterKey(ctx context.Context, opts Options) ([]byte, error) {
 
 // resolveKeyEnv ensures an explicit KeyFile overrides the ambient default
 // SECRETPROTECTOR_MASTER_KEY unless KeyEnv was also set explicitly.
+// Precedence: non-empty KeyEnv > explicit empty KeyEnv or non-empty KeyFile (disable default) > DefaultKeyEnv.
 func resolveKeyEnv(opts Options, keyFile string) string {
 	if envName := strings.TrimSpace(opts.KeyEnv); envName != "" {
 		return envName
@@ -127,6 +149,10 @@ func resolveKeyEnv(opts Options, keyFile string) string {
 	return libsecsecrets.DefaultKeyEnv
 }
 
+// --- Error Wrapping ---
+
+// wrapKeyError preserves context cancellation/deadlines and classifies key-loading
+// failures into ErrKeyAuth (missing/invalid key) or ErrKeyIO (security/permission/I/O).
 func wrapKeyError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
@@ -137,6 +163,8 @@ func wrapKeyError(err error) error {
 	return fmt.Errorf("%w: %w", ErrKeyIO, err)
 }
 
+// wrapCryptoError preserves context cancellation/deadlines and wraps decryption
+// failures under ErrIntegrity without embedding plaintext, ciphertext, or key material.
 func wrapCryptoError(op string, err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err

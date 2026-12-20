@@ -1,3 +1,16 @@
+// Test strategy for streaming upload and download transfers.
+//
+// Verifies remote path validation, PowerShell Base64 UTF-8 literal escaping,
+// envelope-aware chunk sizing, single-process uploads/downloads across both
+// winrm.Client and RawClient paths, HTTP 503 retries, progress callbacks,
+// SHA-256 verification, and overwrite/size/truncation/header-cap guards.
+// Uses an in-process httptest.Server WS-Man SOAP mock and t.TempDir() isolation.
+//
+// Edge cases covered: 0-byte uploads, multi-chunk binary payloads containing
+// NUL/high bytes/CRLF, path traversal rejection, single-Send 100 KiB upload,
+// SHA-256 mismatch leaving destination untouched, oversized/truncated streams,
+// and unbounded header rejection.
+// Platform note: POSIX 0600 file-mode assertions are skipped on Windows.
 package transfer
 
 import (
@@ -24,6 +37,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 	"github.com/masterzen/winrm"
 )
+
+// --- Validation & Chunk Sizing Tests ---
 
 func TestValidateRemotePathAndSafeLiteral(t *testing.T) {
 	if err := ValidateRemotePath(`C:\Temp\my file (1).txt`); err != nil {
@@ -64,6 +79,8 @@ func TestChunkSizeForEnvelope(t *testing.T) {
 	}
 }
 
+// --- WS-Man Streaming Mock Server ---
+
 // extractSendStream decodes the <rsp:Stream Name="stdin"> Base64 content from a WS-Man Send body.
 func extractSendStream(body string) (payload []byte, isEOF bool) {
 	type streamEl struct {
@@ -89,6 +106,7 @@ func extractSendStream(body string) (payload []byte, isEOF bool) {
 	return decoded, isEOF
 }
 
+// streamMock simulates a single-shell WS-Man SOAP endpoint for upload and download tests.
 type streamMock struct {
 	server *httptest.Server
 	client *winrm.Client
@@ -106,6 +124,9 @@ type streamMock struct {
 	exitCode     int
 }
 
+// newStreamMock starts an httptest.Server backed by streamMock and configures a
+// winrm.Client pointing at it. When waitEOF is true, Receive blocks until stdin EOF
+// or Signal is received.
 func newStreamMock(t *testing.T, waitEOF bool) *streamMock {
 	t.Helper()
 	m := &streamMock{}
@@ -199,6 +220,8 @@ func newStreamMock(t *testing.T, waitEOF bool) *streamMock {
 	m.client = client
 	return m
 }
+
+// --- Upload Tests ---
 
 func TestStreamingUploadSingleProcessAndGuards(t *testing.T) {
 	dir := t.TempDir()
@@ -312,6 +335,8 @@ func TestUpload100KiBUsesSingleSendRequest(t *testing.T) {
 	}
 }
 
+// --- Retry Tests ---
+
 func TestUploadAndDownloadRetries(t *testing.T) {
 	dir := t.TempDir()
 	payload := []byte("retry-streaming-payload-\x00\xff-bytes")
@@ -358,6 +383,8 @@ func TestUploadAndDownloadRetries(t *testing.T) {
 		t.Fatalf("retried download mismatch: %q (%v)", got, err)
 	}
 }
+
+// --- Download Verification & Guard Tests ---
 
 func TestStreamingDownloadVerifiedAndGuards(t *testing.T) {
 	dir := t.TempDir()
@@ -438,6 +465,8 @@ func TestStreamingDownloadVerifiedAndGuards(t *testing.T) {
 		t.Fatalf("expected header cap rejection, got %v", err)
 	}
 }
+
+// --- RawClient Transport Tests ---
 
 func TestRawClientUploadAndDownload(t *testing.T) {
 	dir := t.TempDir()

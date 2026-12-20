@@ -1,3 +1,15 @@
+// Test strategy for secrets.go:
+//   - Verifies canonical HostUserAAD normalization, IsEncrypted prefix checks, ZeroBuffer
+//     memory scrubbing, Encrypt/Decrypt round-trips across all key sources (default env, custom
+//     env, key file, explicit precedence), sentinel error classification, context cancellation
+//     pass-through, and non-leakage of plaintext/ciphertext/keys in error messages.
+//   - Isolation: uses t.Setenv, ephemeral keys from libsecsecrets, and platform-specific test
+//     helpers (makeProtectedKeyDir, makeInsecureKeyFile, makeBroadACLKeyFile).
+//   - Edge cases: nil context guard, explicit empty KeyEnv disabling default fallback,
+//     tampered GCM tags, swapped/missing AAD, unprefixed/truncated ciphertexts, and canceled
+//     context checked before prefix validation.
+//   - Platform notes: Unix tests mode-0644 ErrInsecurePermissions; Windows tests %TEMP%
+//     ErrInsecureLocation and broad NTFS ACL ErrInsecurePermissions.
 package secrets
 
 import (
@@ -13,6 +25,8 @@ import (
 
 	"github.com/edsilegxrepo/secretprotector/pkg/libsecsecrets"
 )
+
+// --- AAD, Prefix, and Zeroing Helpers ---
 
 func TestHostUserAAD(t *testing.T) {
 	t.Parallel()
@@ -39,6 +53,8 @@ func TestIsEncryptedAndZeroBuffer(t *testing.T) {
 		}
 	}
 }
+
+// --- Round-Trip Key Source Precedence ---
 
 func TestEncryptDecryptRoundTripSources(t *testing.T) {
 	hexKey, err := libsecsecrets.GenerateKey()
@@ -146,6 +162,8 @@ func TestEncryptDecryptRoundTripSources(t *testing.T) {
 		}
 	})
 }
+
+// --- Error Classification and Non-Leakage ---
 
 func TestErrorClassificationAndNoLeak(t *testing.T) {
 	hexKey, err := libsecsecrets.GenerateKey()
@@ -295,6 +313,9 @@ func TestErrorClassificationAndNoLeak(t *testing.T) {
 	}
 }
 
+// --- Test Assertions ---
+
+// assertNoLeak fails the test if err exposes plaintext, ciphertext, ciphertext body, or master key.
 func assertNoLeak(t *testing.T, err error, plain []byte, ciphertext, key string) {
 	t.Helper()
 	msg := err.Error()

@@ -1,5 +1,6 @@
 //go:build !windows
 
+// Unix implementation of parent directory fsync after atomic file commits inside os.Root.
 package fsutil
 
 import (
@@ -8,6 +9,11 @@ import (
 	"syscall"
 )
 
+// --- Directory Sync ---
+
+// syncDir opens dirRel inside root and calls Sync to persist directory entry updates
+// (create/rename/unlink). Filesystems that do not support directory fsync (EINVAL,
+// ENOTSUP, EROFS) are treated as non-fatal.
 func syncDir(root *os.Root, dirRel string) error {
 	d, err := root.Open(dirRel)
 	if err != nil {

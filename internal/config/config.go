@@ -1,3 +1,20 @@
+// Package config defines winrm-cli's runtime configuration model, layered loading
+// from JSON config files and WINRM_* environment variables, secret resolution,
+// strict validation rules, non-fatal security warnings, and process exit codes.
+//
+// Core components:
+//   - Config / Defaults: unified execution, auth, TLS, proxy, and diagnostic settings.
+//   - FileConfig / LoadFile / ApplyFile / ApplyEnv: hardened 0600 JSON loading and env overlay.
+//   - ResolveSecrets / ResolvePassword: decrypts v1:gcm: secrets and resolves prompts/env vars.
+//   - Validate / Warnings: enforces mutual exclusions, transport/auth constraints, and security notices.
+//   - ExitError / ErrorCodeLabel: standardized exit codes (0-9) and JSON error_code labels.
+//
+// Data flow:
+//  1. Start with Defaults().
+//  2. Overlay optional config file via LoadFile + ApplyFile (lowest precedence above defaults).
+//  3. Overlay WINRM_* environment variables via ApplyEnv.
+//  4. Apply explicit CLI flags and record them in SetFlags (highest precedence).
+//  5. Call Validate() to collect all constraint violations, then ResolveSecrets() before dialing.
 package config
 
 import (
@@ -20,9 +37,12 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 )
 
+// --- Authentication Modes and Supported Values ---
+
 // AuthMode identifies the WinRM authentication transport.
 type AuthMode string
 
+// Supported WinRM authentication modes.
 const (
 	AuthBasic    AuthMode = "basic"
 	AuthNTLM     AuthMode = "ntlm"
@@ -45,6 +65,8 @@ var ValidNTLMMinKeyBits = []int{0, 40, 56, 128}
 
 // ValidTLSMinVersions lists accepted minimum TLS versions.
 var ValidTLSMinVersions = []string{"1.2", "1.3"}
+
+// --- ISO-8601 Duration Parsing ---
 
 // ParseISO8601Duration parses WinRM PT[H][M][S] durations (including fractional seconds, e.g. PT1.5S),
 // enforcing strict H -> M -> S unit order and rejecting int64 duration overflows.
@@ -108,6 +130,7 @@ func ParseISO8601Duration(s string) (time.Duration, error) {
 	return total, nil
 }
 
+// isoUnit maps an ISO-8601 time unit suffix to its strict ordering rank and duration multiplier.
 func isoUnit(ch byte) (order int, unit time.Duration, ok bool) {
 	switch ch {
 	case 'H':
@@ -121,6 +144,8 @@ func isoUnit(ch byte) (order int, unit time.Duration, ok bool) {
 	}
 }
 
+// parseISODurationPart converts a single numeric segment into a time.Duration,
+// guarding against int64 overflow for both integer and fractional-second values.
 func parseISODurationPart(numStr string, unit time.Duration, hasDot bool, raw string) (time.Duration, error) {
 	if hasDot {
 		f, err := strconv.ParseFloat(numStr, 64)
@@ -140,6 +165,8 @@ func parseISODurationPart(numStr string, unit time.Duration, hasDot bool, raw st
 	}
 	return time.Duration(n) * unit, nil
 }
+
+// --- Defaults and Configuration Model ---
 
 // Default constants shared across config parsing and validation.
 const (
@@ -239,6 +266,9 @@ func Defaults() Config {
 	}
 }
 
+// --- Environment, Flag, and Effective-Value Helpers ---
+
+// lookupEnv queries EnvLookup when injected (tests) and otherwise falls back to os.LookupEnv.
 func (c Config) lookupEnv(key string) (string, bool) {
 	if c.EnvLookup != nil {
 		return c.EnvLookup(key)
@@ -246,6 +276,7 @@ func (c Config) lookupEnv(key string) (string, bool) {
 	return os.LookupEnv(key)
 }
 
+// isSet reports whether the named CLI flag was explicitly supplied by the caller.
 func (c Config) isSet(name string) bool {
 	return c.SetFlags != nil && c.SetFlags[name]
 }
@@ -321,6 +352,8 @@ func (c Config) IsIPHost() bool {
 	return err == nil
 }
 
+// --- Secret Resolution ---
+
 // ResolvePassword reads the password from PasswordEnv or PromptPassword if configured.
 // It returns a copy of Config with Password populated without mutating global state.
 func (c Config) ResolvePassword() (Config, error) {
@@ -340,8 +373,11 @@ func (c Config) ResolveSecrets(ctx context.Context) (Config, error) {
 		KeyFile:   c.MasterKeyFile,
 	}
 
+	// Precedence: encrypted_password (bound to canonical host/user AAD) >
+	// --password-env (auto-decrypts v1:gcm:) > WINRM_PASSWORD (auto-decrypts v1:gcm:) > --ask-pass.
 	if c.EncryptedPassword != "" {
 		opts := keyOpts
+		// Bind decryption to canonical lowercase host/username AAD to block cross-target replay.
 		opts.AAD = secrets.HostUserAAD(c.Host, c.Username)
 		plain, err := secrets.Decrypt(ctx, c.EncryptedPassword, opts)
 		if err != nil {
@@ -382,6 +418,7 @@ func (c Config) ResolveSecrets(ctx context.Context) (Config, error) {
 		c.Password = val
 	}
 
+	// Decrypt encrypted_proxy only when neither --proxy nor WINRM_PROXY overrides it.
 	if !c.ProxySet && !c.EnvProxySet && c.EncryptedProxy != "" {
 		plain, err := secrets.Decrypt(ctx, c.EncryptedProxy, keyOpts)
 		if err != nil {
@@ -398,6 +435,8 @@ func (c Config) ResolveSecrets(ctx context.Context) (Config, error) {
 	return c, nil
 }
 
+// validateProxyURL ensures a proxy URL parses cleanly with an http or https scheme and non-empty host.
+// Parse errors intentionally omit raw input; invalid scheme/host messages use u.Redacted().
 func validateProxyURL(raw, source string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -410,9 +449,12 @@ func validateProxyURL(raw, source string) error {
 	return nil
 }
 
+// hasEffectiveProxy reports whether an HTTP(S) proxy is active after applying CLI/env overrides.
 func (c Config) hasEffectiveProxy() bool {
 	return c.Proxy != "" || (c.EncryptedProxy != "" && !c.ProxySet && !c.EnvProxySet)
 }
+
+// --- Validation ---
 
 // Validate checks every constraint and returns all violations joined with errors.Join.
 func (c Config) Validate() error {
@@ -426,6 +468,7 @@ func (c Config) Validate() error {
 	return errors.Join(errs...)
 }
 
+// validateCoreFields validates host, port, transport, auth enum, TLS, timeout, locale, envelope, and retry bounds.
 func (c Config) validateCoreFields() []error {
 	var errs []error
 	if strings.TrimSpace(c.Host) == "" {
@@ -472,6 +515,8 @@ func (c Config) validateCoreFields() []error {
 	return errs
 }
 
+// validateCredentialsAndProxy enforces password-source mutual exclusivity, v1:gcm: prefixes
+// on active encrypted fields, stdin collision rules, client cert/key pairing, proxy URLs, and script pinning.
 func (c Config) validateCredentialsAndProxy() []error {
 	var errs []error
 	pwSources := 0
@@ -517,6 +562,7 @@ func (c Config) validateCredentialsAndProxy() []error {
 	return errs
 }
 
+// validateScriptPin verifies that an optional --script-sha256 pin is a 64-character hex string.
 func (c Config) validateScriptPin() []error {
 	if c.ScriptSHA256 == "" {
 		return nil
@@ -531,6 +577,7 @@ func (c Config) validateScriptPin() []error {
 	return nil
 }
 
+// validateCommandFlags enforces command, --ps-file, --powershell, --script-root, and --script-sha256 rules.
 func (c Config) validateCommandFlags() []error {
 	var errs []error
 	if c.RequireCommand {
@@ -556,6 +603,7 @@ func (c Config) validateCommandFlags() []error {
 	return errs
 }
 
+// validateAuthFlags groups auth-scoped flag checks, proxy compatibility checks, and per-mode constraints.
 func (c Config) validateAuthFlags() []error {
 	var errs []error
 	errs = append(errs, c.validateAuthScope()...)
@@ -564,6 +612,7 @@ func (c Config) validateAuthFlags() []error {
 	return errs
 }
 
+// validateAuthScope rejects explicitly set flags that do not apply to the chosen authentication mode.
 func (c Config) validateAuthScope() []error {
 	var errs []error
 	if c.isSet("ntlm-min-key-bits") && c.Auth != AuthCredSSP && (c.Auth != AuthNTLM || !c.Encrypt) {
@@ -582,6 +631,7 @@ func (c Config) validateAuthScope() []error {
 	return errs
 }
 
+// validateProxySupport rejects --proxy and --socks5 for auth modes whose upstream constructors lack support.
 func (c Config) validateProxySupport() []error {
 	var errs []error
 	if c.SOCKS5 != "" && (c.Auth == AuthKerberos || (c.Auth == AuthNTLM && c.Encrypt)) {
@@ -593,6 +643,7 @@ func (c Config) validateProxySupport() []error {
 	return errs
 }
 
+// validateAuthMode checks invariants specific to each supported AuthMode.
 func (c Config) validateAuthMode() []error {
 	var errs []error
 	switch c.Auth {
@@ -627,6 +678,8 @@ func (c Config) validateAuthMode() []error {
 	}
 	return errs
 }
+
+// --- Security and Operational Warnings ---
 
 // Warnings returns non-fatal security or operational warnings for stderr.
 func (c Config) Warnings() []string {

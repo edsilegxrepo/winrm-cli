@@ -1,3 +1,10 @@
+// Test strategy for config.go:
+//   - Verifies effective port/proto/ccache/SPN resolution, Config.Validate rules across
+//     all auth modes and flags, ResolvePassword env lookup, security Warnings, IPv4/IPv6
+//     literal detection, ISO-8601 duration parsing/overflow rejection, and --require-https.
+//   - Isolation: uses t.Setenv and injected Config.EnvLookup stubs; no network or filesystem I/O.
+//   - Edge cases: joined validation errors, identical WINRM_PASSWORD vs --password-env,
+//     KRB5CCNAME suppression with password auth, fractional/out-of-order/overflow durations.
 package config
 
 import (
@@ -5,6 +12,8 @@ import (
 	"testing"
 	"time"
 )
+
+// --- Effective Value Resolution ---
 
 func TestEffectivePortAndProto(t *testing.T) {
 	c := Defaults()
@@ -55,6 +64,8 @@ func TestEffectiveCCacheAndSPN(t *testing.T) {
 		t.Fatalf("explicit SPN = %q, want HTTP/custom.example.com", got)
 	}
 }
+
+// --- Validation Matrix ---
 
 func TestValidateMatrix(t *testing.T) {
 	tests := []struct {
@@ -484,6 +495,8 @@ func TestValidateMatrix(t *testing.T) {
 	}
 }
 
+// --- Password Resolution and Warnings ---
+
 func TestResolvePassword(t *testing.T) {
 	c := Defaults()
 	c.PasswordEnv = "TEST_WINRM_PASS"
@@ -527,6 +540,8 @@ func TestWarnings(t *testing.T) {
 	}
 }
 
+// --- Host and Duration Parsing ---
+
 func TestIsIPHostIPv4AndIPv6(t *testing.T) {
 	for _, host := range []string{"127.0.0.1", "192.0.2.10", "::1", "2001:db8::1"} {
 		c := Config{Host: host}
@@ -564,6 +579,8 @@ func TestParseISO8601Duration(t *testing.T) {
 		}
 	}
 }
+
+// --- HTTPS Enforcement ---
 
 func TestRequireHTTPSValidation(t *testing.T) {
 	cfg := Defaults()

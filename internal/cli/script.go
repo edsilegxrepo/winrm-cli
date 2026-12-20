@@ -1,3 +1,6 @@
+// Implementation of the script subcommand, which loads, SHA-256-verifies, and
+// sanitizes a local batch file and executes its commands sequentially over a
+// single WinRM shell (or previews them under --dry-run).
 package cli
 
 import (
@@ -13,6 +16,11 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 )
 
+// --- script Subcommand ---
+
+// runScript loads and parses a local batch script, handles --dry-run preview
+// without requiring host credentials or network access, and otherwise executes
+// all commands inside one WinRM shell session.
 func runScript(ctx context.Context, args []string, opts Options) error {
 	var dryRun bool
 	fs, cfg, helpShown, err := parseWithPrecedence("script", args, opts, false, func(fs *flag.FlagSet, c *config.Config) {
@@ -31,6 +39,8 @@ func runScript(ctx context.Context, args []string, opts Options) error {
 		}
 	}
 
+	// Validate, sanitize, and SHA-256-verify the script before contacting the host
+	// so --dry-run succeeds completely offline.
 	loaded, err := script.LoadFile(fs.Arg(0), script.LoadOptions{
 		RootDir:        cfg.ScriptRoot,
 		ExpectedSHA256: cfg.ScriptSHA256,
@@ -89,10 +99,11 @@ func runScript(ctx context.Context, args []string, opts Options) error {
 	}
 	if runErr != nil {
 		code, _ := transport.ClassifyError(runErr)
+		// Preserve non-zero remote exit code over the generic error classification.
 		if exitCode != 0 {
 			code = exitCode
 		}
-		return &config.ExitError{Code: code, Err: redactErr(runErr, cfg)}
+		return &config.ExitError{Code: code, Err: wrapAuthHint(runErr, cfg, code)}
 	}
 	if exitCode != 0 {
 		return &config.ExitError{Code: exitCode}
@@ -100,6 +111,10 @@ func runScript(ctx context.Context, args []string, opts Options) error {
 	return nil
 }
 
+// --- Dry-Run Output ---
+
+// emitScriptDryRun writes the parsed, sanitized command list and file digest
+// as either JSON (script.BatchResult) or numbered text lines.
 func emitScriptDryRun(cfg config.Config, loaded script.LoadedFile, cmds []string, opts Options) error {
 	if cfg.JSON {
 		res := script.BatchResult{

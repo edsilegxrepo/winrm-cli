@@ -1,3 +1,7 @@
+// Implementation of the encrypt-secret subcommand, which reads a plaintext
+// secret from stdin or an interactive hidden prompt, binds optional AAD
+// (canonical host/username or explicit override), and writes v1:gcm ciphertext
+// to stdout without ever accepting plaintext secrets as CLI arguments.
 package cli
 
 import (
@@ -14,6 +18,9 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 )
 
+// --- Constants & Subcommand Entry Point ---
+
+// maxEncryptSecretBytes caps piped secret payloads to avoid unbounded allocations.
 const maxEncryptSecretBytes = 10 * 1024 * 1024 // 10 MiB cap for piped secrets
 
 // runEncryptSecret encrypts a secret read from stdin (or an interactive hidden prompt)
@@ -60,6 +67,8 @@ func runEncryptSecret(ctx context.Context, args []string, opts Options) error {
 	if err := validateEncryptSecretFlags(host, username, visited); err != nil {
 		return &config.ExitError{Code: config.ExitUsage, Err: err}
 	}
+	// Reject reading both the master key and the secret payload from stdin in
+	// non-interactive mode.
 	if !opts.StdinIsTTY && strings.TrimSpace(keyFile) == "-" {
 		return &config.ExitError{
 			Code: config.ExitUsage,
@@ -67,6 +76,8 @@ func runEncryptSecret(ctx context.Context, args []string, opts Options) error {
 		}
 	}
 
+	// Derive optional AES-GCM associated data (AAD) to bind ciphertext either
+	// to a canonical host+username pair or to a caller-supplied context string.
 	var aad []byte
 	switch {
 	case visited["host"] || visited["username"]:
@@ -79,6 +90,7 @@ func runEncryptSecret(ctx context.Context, args []string, opts Options) error {
 	if err != nil {
 		return &config.ExitError{Code: config.ExitLocalIO, Err: err}
 	}
+	// Scrub plaintext bytes from memory once encryption completes or fails.
 	defer secrets.ZeroBuffer(plain)
 	if len(plain) == 0 {
 		return &config.ExitError{Code: config.ExitUsage, Err: errors.New("secret value cannot be empty")}
@@ -101,6 +113,11 @@ func runEncryptSecret(ctx context.Context, args []string, opts Options) error {
 	return nil
 }
 
+// --- Validation & Secret Input ---
+
+// validateEncryptSecretFlags enforces mutual exclusion between --aad and
+// --host/--username and requires --host and --username to be supplied together
+// as non-empty values.
 func validateEncryptSecretFlags(host, username string, visited map[string]bool) error {
 	hostSet := visited["host"]
 	userSet := visited["username"]
@@ -117,6 +134,9 @@ func validateEncryptSecretFlags(host, username string, visited map[string]bool) 
 	return nil
 }
 
+// readSecretToEncrypt obtains plaintext either via the hidden-echo TTY prompt
+// or by reading up to maxEncryptSecretBytes from stdin (stripping a single
+// trailing CRLF or LF while preserving interior whitespace).
 func readSecretToEncrypt(opts Options) ([]byte, error) {
 	if opts.StdinIsTTY {
 		if opts.PromptPassword == nil {

@@ -1,3 +1,6 @@
+// classify.go maps transport, protocol, TLS, secret, network, and local I/O errors
+// to stable process exit codes/labels and scrubs sensitive values from diagnostic
+// strings.
 package transport
 
 import (
@@ -16,7 +19,12 @@ import (
 	"github.com/masterzen/winrm"
 )
 
+// --- Error Classification ---
+
 // ClassifyError maps an error to a granular exit code and stable error_code string.
+// Precedence: nil -> timeout/cancel -> WS-Man fault -> typed secrets sentinels ->
+// TLS -> integrity text -> HTTP auth text -> network -> auth protocol tokens ->
+// local filesystem I/O -> runtime fallback.
 func ClassifyError(err error) (int, string) {
 	if err == nil {
 		return config.ExitOK, config.ErrorCodeLabel(config.ExitOK)
@@ -59,6 +67,8 @@ func ClassifyError(err error) (int, string) {
 			return config.ExitAuth, config.ErrorCodeLabel(config.ExitAuth)
 		}
 	}
+	// Classify network before protocol tokens so e.g. "credssp dial tcp: i/o timeout"
+	// reports ExitNetwork instead of ExitAuth.
 	if isNetworkError(err, msg) {
 		return config.ExitNetwork, config.ErrorCodeLabel(config.ExitNetwork)
 	}
@@ -78,6 +88,9 @@ func ClassifyError(err error) (int, string) {
 	return config.ExitRuntime, config.ErrorCodeLabel(config.ExitRuntime)
 }
 
+// --- Error Matchers ---
+
+// isTLSError reports whether err represents an x509/TLS verification or handshake failure.
 func isTLSError(err error) bool {
 	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
 		return true
@@ -105,6 +118,7 @@ func isTLSError(err error) bool {
 	return false
 }
 
+// isNetworkError reports whether err represents a DNS, dial, timeout, or proxy transport failure.
 func isNetworkError(err error, lowerMsg string) bool {
 	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return true
@@ -126,6 +140,8 @@ func isNetworkError(err error, lowerMsg string) bool {
 	}
 	return false
 }
+
+// --- Secret Redaction ---
 
 // RedactSecrets scrubs secret strings (passwords, proxy URL credentials) from diagnostic text.
 func RedactSecrets(msg string, secrets ...string) string {

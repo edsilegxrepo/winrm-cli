@@ -1,3 +1,11 @@
+// Tests for batch command parsing, sequential execution, and bounded UTF-8 capture.
+//
+// Strategy:
+//   - Verifies ParseCommands whitespace/comment stripping, empty rejection, and line/count caps.
+//   - Mocks WS-Man SOAP shell/Create, Command, Receive, and Delete endpoints via httptest.Server
+//     to assert single-shell reuse, stop-on-nonzero, non-ownership of reused shell IDs, and
+//     pre-canceled context handling.
+//   - Verifies transport.LimitedBuffer truncates cleanly on UTF-8 rune boundaries.
 package script
 
 import (
@@ -19,6 +27,8 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 	"github.com/masterzen/winrm"
 )
+
+// --- Command Parsing Tests ---
 
 func TestParseCommands(t *testing.T) {
 	cmds, err := ParseCommands("# header\n\n  hostname  \n# mid\nwhoami\n\n")
@@ -43,6 +53,8 @@ func TestParseCommands(t *testing.T) {
 		t.Fatal("expected error for exceeding max command count")
 	}
 }
+
+// --- Batch Execution Tests ---
 
 func TestRunBatchSingleShellAndReusedShellID(t *testing.T) {
 	var createCount, deleteCount, cmdCount atomic.Int32
@@ -114,6 +126,8 @@ func TestRunBatchSingleShellAndReusedShellID(t *testing.T) {
 		t.Fatalf("expected immediate cancel stop, got err=%v len=%d cmds=%d", err, len(res), cmdCount.Load())
 	}
 }
+
+// --- Output Buffer Tests ---
 
 func TestBatchLimitedBufferUTF8(t *testing.T) {
 	lb := &transport.LimitedBuffer{Max: 3}

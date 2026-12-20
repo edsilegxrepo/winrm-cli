@@ -1,3 +1,11 @@
+// Parallel range-download support for files at or above minParallelDownloadBytes.
+//
+// After Download's single metadata shell reports a file size >= 1 MiB and its
+// SHA-256 digest, downloadParallel pre-allocates a scoped 0600 temp file,
+// divides the file into contiguous byte ranges (distributing any remainder one
+// byte per leading worker), and runs concurrent RawClient range workers writing
+// disjoint offsets with WriteAt. Once all workers succeed, the assembled file
+// is hashed end-to-end and verified in constant time before atomic commit.
 package transfer
 
 import (
@@ -17,6 +25,8 @@ import (
 	"github.com/masterzen/winrm"
 )
 
+// --- Concurrency Constants & Handoff Signal ---
+
 const (
 	// DefaultDownloadConcurrency is the default worker count for large downloads.
 	DefaultDownloadConcurrency = 4
@@ -33,6 +43,7 @@ type errUseParallel struct {
 	sha  string
 }
 
+// Error implements error for errUseParallel.
 func (e *errUseParallel) Error() string {
 	return "switch to parallel download"
 }
@@ -48,6 +59,10 @@ func ValidateDownloadConcurrency(n int) error {
 	return nil
 }
 
+// --- Metadata Parsing & PowerShell Range Scripts ---
+
+// parseRemoteMeta parses and validates the "<size> <sha256>" header emitted by
+// remote download scripts, enforcing non-negative size <= maxBytes and 64-char hex SHA-256.
 func parseRemoteMeta(header string, maxBytes int64) (int64, string, error) {
 	fields := strings.Fields(strings.TrimSpace(header))
 	if len(fields) != 2 {
@@ -70,6 +85,10 @@ func parseRemoteMeta(header string, maxBytes int64) (int64, string, error) {
 	return sz, sha, nil
 }
 
+// buildMetaOrSmallScript returns a PowerShell script that validates the remote
+// file (exit 4 if missing, exit 5 if over maxBytes), writes the ASCII metadata
+// line, and streams the body immediately only when size < threshold so small
+// downloads stay in a single shell.
 func buildMetaOrSmallScript(pathExpr string, maxBytes, threshold int64) string {
 	return fmt.Sprintf(
 		"$ErrorActionPreference='Stop';$p=%s;"+
@@ -84,6 +103,9 @@ func buildMetaOrSmallScript(pathExpr string, maxBytes, threshold int64) string {
 	)
 }
 
+// buildRangeScript returns a PowerShell script that opens pathExpr with
+// FileShare::Read (allowing concurrent workers), seeks to offset, and writes
+// exactly length raw bytes to stdout, throwing on unexpected EOF.
 func buildRangeScript(pathExpr string, offset, length int64) string {
 	return fmt.Sprintf(
 		"$ErrorActionPreference='Stop';$p=%s;"+
@@ -103,6 +125,9 @@ func buildRangeScript(pathExpr string, offset, length int64) string {
 	)
 }
 
+// --- Raw Shell Helper & Parallel Download Orchestrator ---
+
+// openRawShellWithRetry opens a RawClient shell with transient-error retries and backoff.
 func openRawShellWithRetry(ctx context.Context, rc *transport.RawClient, opts Options, op string) (string, error) {
 	var shellID string
 	err := transport.DoWithRetry(ctx, opts.Retries, 250*time.Millisecond, opts.Logger, op, func() error {
@@ -116,6 +141,9 @@ func openRawShellWithRetry(ctx context.Context, rc *transport.RawClient, opts Op
 	return shellID, nil
 }
 
+// downloadParallel pre-allocates a 0600 scoped temp file, fans out worker
+// goroutines over contiguous byte ranges, cancels all peers on first error, and
+// verifies full-file SHA-256 before committing atomically to relPath.
 func downloadParallel(ctx context.Context, root *os.Root, relPath, localPath, pathExpr string, remoteSize int64, remoteSHA string, maxBytes int64, workers int, opts Options) (int64, string, error) {
 	workers = min(max(workers, 1), MaxDownloadConcurrency)
 	if int64(workers) > remoteSize {
@@ -126,6 +154,7 @@ func downloadParallel(ctx context.Context, root *os.Root, relPath, localPath, pa
 		progressBytes atomic.Int64
 		progressMu    sync.Mutex
 	)
+	// Serialize Progress callbacks because range workers run concurrently.
 	reportProgress := func(delta int64) {
 		cur := progressBytes.Add(delta)
 		if opts.Progress != nil {
@@ -143,6 +172,7 @@ func downloadParallel(ctx context.Context, root *os.Root, relPath, localPath, pa
 		groupCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
+		// Split remoteSize evenly; assign the remainder 1 byte each to the first workers.
 		chunkBase := remoteSize / int64(workers)
 		remainder := remoteSize % int64(workers)
 
@@ -207,6 +237,11 @@ func downloadParallel(ctx context.Context, root *os.Root, relPath, localPath, pa
 	return remoteSize, remoteSHA, nil
 }
 
+// --- Range Worker & Positional Writer ---
+
+// runDownloadWorker opens a dedicated RawClient and shell for one byte range,
+// retries transient failures (rolling back reported progress on retry), and
+// verifies exact byte length and remote exit status.
 func runDownloadWorker(ctx context.Context, workerID int, dst *os.File, pathExpr string, rangeStart, rangeLen int64, opts Options, report func(int64), polls, bytesIn *atomic.Int64) error {
 	rc, err := opts.NewRawClient()
 	if err != nil {
@@ -229,6 +264,7 @@ func runDownloadWorker(ctx context.Context, workerID int, dst *os.File, pathExpr
 
 	var prevReported int64
 	return transport.DoWithRetry(ctx, opts.Retries, 250*time.Millisecond, opts.Logger, "transfer_download_range", func() error {
+		// Subtract bytes reported by the failed attempt so aggregate progress stays accurate.
 		if prevReported > 0 {
 			report(-prevReported)
 			prevReported = 0
@@ -278,6 +314,8 @@ func runDownloadWorker(ctx context.Context, workerID int, dst *os.File, pathExpr
 	})
 }
 
+// rangeWriter writes a worker's sequential stdout stream to its assigned disjoint
+// offset slice in dst using positional WriteAt, guarding against range overflow.
 type rangeWriter struct {
 	dst     *os.File
 	base    int64
@@ -288,6 +326,7 @@ type rangeWriter struct {
 	err     error
 }
 
+// Write rejects writes beyond limit and writes p to dst at base+written.
 func (rw *rangeWriter) Write(p []byte) (int, error) {
 	if rw.written+int64(len(p)) > rw.limit {
 		rw.err = fmt.Errorf("remote range overflow at offset %d (limit %d)", rw.base+rw.written, rw.limit)

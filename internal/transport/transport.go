@@ -1,3 +1,24 @@
+// Package transport builds WinRM endpoints, authenticators, and proxies, and
+// executes remote commands over WS-Man with retry, timeout alignment, and stream
+// handling.
+//
+// Core components:
+//   - transport.go: endpoint/parameter/decorator construction, client lifecycle,
+//     retry helpers (DoWithRetry, DoWithRetryIf), timeout capping (ApplyCmdTimeout),
+//     and concurrent stdout/stderr/stdin execution (Run, RunCommand, RunOnShell).
+//   - raw.go: synchronous single-transporter WS-Man RPC wrapper (RawClient) for
+//     streaming uploads without Receive-loop contention.
+//   - classify.go: error-to-exit-code classification (ClassifyError) and secret
+//     redaction (RedactSecrets).
+//   - auth_diag.go: actionable remediation hints for NTSTATUS, Kerberos, TLS,
+//     and HTTP 401/403 failures (DiagnoseAuthError).
+//   - limited_buffer.go: UTF-8-aware bounded writer (LimitedBuffer).
+//
+// Data flow: config.Config is normalized by ApplyCmdTimeout, converted into a
+// *winrm.Endpoint, *winrm.Parameters, and auth-specific TransportDecorator via
+// NewClient, then used to retry shell creation and stream SOAP I/O until remote
+// exit. Errors are wrapped with WS-Man fault context and mapped/redacted by
+// classify.go and auth_diag.go.
 package transport
 
 import (
@@ -23,10 +44,18 @@ import (
 	"golang.org/x/net/proxy"
 )
 
+// --- Constants ---
+
 const (
-	stdinBufferSize       = 32 * 1024
+	// stdinBufferSize bounds buffered stdin reads for interactive/piped runs and
+	// per-iteration copies in copyStream.
+	stdinBufferSize = 32 * 1024
+	// strictStdinBufferSize is used when strictStdin copies from non-WriterTo
+	// readers to reduce the number of shell/Send SOAP round trips.
 	strictStdinBufferSize = 128 * 1024
 )
+
+// --- Endpoint & Client Construction ---
 
 // BuildEndpoint constructs a winrm.Endpoint from cfg, loading configured PEM files
 // and applying TLSServerName and MinVersion via TLSConfig.
@@ -73,6 +102,7 @@ func BuildEndpoint(cfg config.Config) (*winrm.Endpoint, error) {
 		cfg.Timeout,
 	)
 	ep.TLSServerName = cfg.TLSServerName
+	// Explicitly enforce configured minimum TLS version on the underlying transport.
 	ep.TLSConfig = &tls.Config{
 		MinVersion: minTLS,
 	}
@@ -97,6 +127,7 @@ func BuildParameters(cfg config.Config, decorator func() winrm.Transporter) *win
 }
 
 // BuildSOCKS5ContextDialer constructs a context-aware dial function routed through cfg.SOCKS5.
+// Returns (nil, nil) when no SOCKS5 proxy is configured.
 func BuildSOCKS5ContextDialer(cfg config.Config) (func(ctx context.Context, network, addr string) (net.Conn, error), error) {
 	if cfg.SOCKS5 == "" {
 		return nil, nil
@@ -110,6 +141,7 @@ func BuildSOCKS5ContextDialer(cfg config.Config) (func(ctx context.Context, netw
 	if err != nil {
 		return nil, fmt.Errorf("configure SOCKS5 proxy %q: %w", cfg.SOCKS5, err)
 	}
+	// Prefer ContextDialer so caller cancellation interrupts in-flight SOCKS5 connects.
 	if cd, ok := d.(proxy.ContextDialer); ok {
 		return cd.DialContext, nil
 	}
@@ -130,12 +162,14 @@ func BuildSOCKS5Dialer(cfg config.Config) (func(network, addr string) (net.Conn,
 }
 
 // BuildProxyFunc constructs an HTTP proxy selector function from cfg.Proxy.
+// Returns (nil, nil) when no proxy URL is configured and redacts userinfo on error.
 func BuildProxyFunc(cfg config.Config) (func(*http.Request) (*url.URL, error), error) {
 	if cfg.Proxy == "" {
 		return nil, nil
 	}
 	u, err := url.Parse(cfg.Proxy)
 	if err != nil {
+		// Omit raw input to avoid leaking credentials from malformed proxy URLs.
 		return nil, errors.New("invalid proxy URL")
 	}
 	if u.Scheme == "" || u.Host == "" {
@@ -184,6 +218,9 @@ func BuildDecorator(cfg config.Config) (func() winrm.Transporter, error) {
 				MinimumKeyBits: cfg.NTLMMinKeyBits,
 			},
 		}
+		// Fail fast if encrypted NTLM settings are invalid instead of deferring
+		// until winrm calls the decorator. Reuse the prebuilt instance on the first
+		// call so callers do not discard an initialized encryption transport.
 		prebuilt, err := winrm.NewEncryptionWithSettings("ntlm", settings)
 		if err != nil {
 			return nil, fmt.Errorf("configure NTLM encryption: %w", err)
@@ -275,6 +312,8 @@ func NewClient(cfg config.Config) (*winrm.Client, *winrm.Endpoint, error) {
 	return client, ep, nil
 }
 
+// --- Command Preparation, Retries & Timeouts ---
+
 // PrepareCommand optionally wraps cmd with winrm.Powershell and verifies encoding succeeded.
 func PrepareCommand(cfg config.Config) (string, []string, error) {
 	if !cfg.PowerShell {
@@ -299,6 +338,7 @@ func IsTransientError(err error) bool {
 	if _, ok := errors.AsType[*winrm.ExecuteCommandError](err); ok {
 		return false
 	}
+	// Match typed EOF sentinels rather than substring "EOF" so XML/parse errors are not retried.
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
@@ -338,6 +378,7 @@ func DoWithRetryIf(ctx context.Context, retries int, baseDelay time.Duration, lo
 		if attempt == retries || !retryable(err) {
 			return err
 		}
+		// Cap shift at 6 so large retry counts cannot overflow delay to 0.
 		shift := min(attempt, 6)
 		delay := min(baseDelay<<shift, 30*time.Second)
 		jitter := time.Duration(rand.Int64N(int64(delay/2 + 1))) // #nosec G404 -- non-cryptographic retry backoff jitter
@@ -367,12 +408,16 @@ func ApplyCmdTimeout(cfg config.Config) config.Config {
 	if cur, err := config.ParseISO8601Duration(cfg.OpTimeout); err != nil || cur > cfg.CmdTimeout {
 		cfg.OpTimeout = fmt.Sprintf("PT%dS", secs)
 	}
+	// Allow a 2s grace margin above CmdTimeout so the server's OperationTimeout
+	// SOAP response arrives cleanly before the HTTP client aborts the poll.
 	httpCap := cfg.CmdTimeout + 2*time.Second
 	if cfg.Timeout <= 0 || cfg.Timeout > httpCap {
 		cfg.Timeout = httpCap
 	}
 	return cfg
 }
+
+// --- Command Execution ---
 
 // Run builds a client for cfg, applies CmdTimeout, and executes the configured command.
 // It returns the remote exit code, or an error for transport/protocol failures.
@@ -411,6 +456,8 @@ func Run(ctx context.Context, cfg config.Config, stdin io.Reader, stdinIsTTY boo
 		return 0, err
 	}
 
+	// Detach stdin for interactive TTYs and CredSSP (whose transport does not
+	// support concurrent stdin forwarding reliably).
 	if stdinIsTTY || cfg.Auth == config.AuthCredSSP {
 		stdin = nil
 	}
@@ -462,6 +509,9 @@ func RunOnShellStdinStrict(ctx context.Context, shell *winrm.Shell, cmd string, 
 	return runOnShell(ctx, shell, cmd, args, stdin, stdout, stderr, true)
 }
 
+// runOnShell executes cmd on shell, concurrently pumping stdin, stdout, and stderr.
+// When strictStdin is true, stdin write/close failures are recorded and trigger a
+// remote Signal close so chunked uploads fail fast instead of hanging.
 func runOnShell(ctx context.Context, shell *winrm.Shell, cmd string, args []string, stdin io.Reader, stdout, stderr io.Writer, strictStdin bool) (int, error) {
 	remoteCmd, err := shell.ExecuteWithContext(ctx, cmd, args...)
 	if err != nil {
@@ -543,11 +593,13 @@ func runOnShell(ctx context.Context, shell *winrm.Shell, cmd string, args []stri
 	remoteCmd.Wait()
 	close(done)
 	wg.Wait()
+	// In strict mode wait for the stdin goroutine so stdinErr is finalized before joining errors.
 	if strictStdin {
 		stdinWG.Wait()
 	}
 
 	cmdErr := remoteCmd.Error()
+	// Only send a terminate Signal when aborted or errored; clean exits need no extra RPC.
 	if ctx.Err() != nil || cmdErr != nil {
 		_ = remoteCmd.Close()
 	}
@@ -562,6 +614,7 @@ func runOnShell(ctx context.Context, shell *winrm.Shell, cmd string, args []stri
 	if cmdErr != nil {
 		errs = append(errs, wrapWinRMError("command execution", cmdErr))
 	}
+	// Prefer local write errors over downstream read errors on the same stream.
 	if stdoutErr != nil {
 		errs = append(errs, fmt.Errorf("write stdout: %w", stdoutErr))
 	} else if stdoutReadErr != nil && cmdErr == nil {
@@ -574,6 +627,8 @@ func runOnShell(ctx context.Context, shell *winrm.Shell, cmd string, args []stri
 	}
 	return remoteCmd.ExitCode(), errors.Join(errs...)
 }
+
+// --- Stream & Error Helpers ---
 
 // copyStream copies from src to dst, separating local write errors from unexpected stream read errors.
 // On local write error, it keeps draining src so masterzen/winrm's internal io.PipeWriter never deadlocks.
@@ -598,6 +653,8 @@ func copyStream(dst io.Writer, src io.Reader) (writeErr, readErr error) {
 	}
 }
 
+// wrapWinRMError annotates op onto err, flagging *winrm.ExecuteCommandError faults
+// while preserving unwrap compatibility for errors.AsType.
 func wrapWinRMError(op string, err error) error {
 	if execErr, ok := errors.AsType[*winrm.ExecuteCommandError](err); ok {
 		return fmt.Errorf("%s (WS-Man fault): %w", op, execErr)

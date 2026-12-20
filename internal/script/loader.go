@@ -1,3 +1,17 @@
+// Package script loads, verifies, sanitizes, parses, and executes local PowerShell
+// and batch script files over WinRM.
+//
+// Core components:
+//   - LoadPSFile / LoadFile: os.Root-confined readers enforcing regular-file checks,
+//     POSIX/NTFS write restrictions, size limits, and optional constant-time SHA-256 pinning.
+//   - SanitizeText: strips an optional UTF-8 BOM, normalizes CRLF to LF, and rejects
+//     invalid UTF-8, dangerous control characters, and Unicode bidi/formatting runes.
+//   - ParseCommands / RunBatch / RunBatchWithOptions (batch.go): parses sanitized batch
+//     text into bounded commands and executes them sequentially over a WinRM shell.
+//
+// Data flow: local script path -> fsutil.ConfinePath + os.OpenRoot -> metadata/ACL checks
+// -> bounded read -> SHA-256 verification -> SanitizeText -> LoadedFile (and optionally
+// ParseCommands -> RunBatchWithOptions).
 package script
 
 import (
@@ -15,6 +29,8 @@ import (
 
 	"github.com/edsilegxrepo/winrm-cli/internal/fsutil"
 )
+
+// --- Script Limits and Types ---
 
 const (
 	// MaxPSFileBytes caps local PowerShell script size (respecting WinRM envelope/argv limits).
@@ -36,6 +52,8 @@ type LoadOptions struct {
 	ExpectedSHA256 string
 	MaxBytes       int64
 }
+
+// --- Confined Script Loading ---
 
 // LoadPSFile reads and sanitizes a PowerShell script strictly confined under opts.RootDir.
 func LoadPSFile(path string, opts LoadOptions) (LoadedFile, error) {
@@ -103,6 +121,7 @@ func LoadFile(path string, opts LoadOptions) (LoadedFile, error) {
 		return LoadedFile{}, err
 	}
 
+	// Read at most MaxBytes+1 so files that grow after Stat are still rejected.
 	raw, err := io.ReadAll(io.LimitReader(f, opts.MaxBytes+1))
 	if err != nil {
 		return LoadedFile{}, fmt.Errorf("read script %q: %w", path, err)
@@ -113,6 +132,7 @@ func LoadFile(path string, opts LoadOptions) (LoadedFile, error) {
 
 	digest := sha256.Sum256(raw)
 	actualHex := hex.EncodeToString(digest[:])
+	// Compare pinned SHA-256 in constant time against the raw (pre-sanitized) file bytes.
 	if opts.ExpectedSHA256 != "" {
 		want := strings.ToLower(strings.TrimSpace(opts.ExpectedSHA256))
 		if len(want) != sha256.Size*2 {
@@ -135,6 +155,8 @@ func LoadFile(path string, opts LoadOptions) (LoadedFile, error) {
 	}, nil
 }
 
+// --- Text Sanitization ---
+
 // SanitizeText validates UTF-8, strips an optional leading BOM, normalizes CRLF to LF,
 // rejects NUL / unsafe ASCII control chars / Unicode bidi-override & zero-width chars,
 // and ensures the resulting content is non-empty.
@@ -150,6 +172,7 @@ func SanitizeText(raw []byte) (string, error) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 
 	for idx, r := range text {
+		// Allow LF and horizontal tab; reject bare CR and all other C0/DEL/C1 controls.
 		if r == '\n' || r == '\t' {
 			continue
 		}
@@ -167,6 +190,8 @@ func SanitizeText(raw []byte) (string, error) {
 	return text, nil
 }
 
+// isDangerousUnicodeFormat reports invisible, line-break, BOM, or bidirectional
+// formatting runes that can obscure reviewed script content (Trojan Source attacks).
 func isDangerousUnicodeFormat(r rune) bool {
 	return (r >= 0x200B && r <= 0x200F) || // zero-width & LRM/RLM
 		(r >= 0x2028 && r <= 0x2029) || // line & paragraph separators

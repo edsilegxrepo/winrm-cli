@@ -331,6 +331,8 @@ winrm-cli/
 
 ## 8. Verification Checklist
 
+> *Historical snapshot (`2026-12-18`, v2.0 baseline): for current post-v2.1.0 coverage, `secretprotector`, `auth_diag.go`, and 21-scenario E2E results, see [TESTING.md](../TESTING.md) and [ARCHITECTURE.md](../ARCHITECTURE.md).*
+
 - [x] `go vet ./...` passes cleanly.
 - [x] `go test ./...` passes cleanly (all migrated + new tests; `scripts/runtests.sh` runs `go vet` for Linux & Windows, `-race -coverprofile` enforcing `>=80%`, `golangci-lint`, `staticcheck`, `gosec`, `nilness`, and `shellcheck` — **`82.3%` total statement coverage**, all 5 linters `0 issues`, `govulncheck`: `No vulnerabilities found`).
 - [x] `winrm-cli --version` prints injected version string matching `%{pkgver}`.

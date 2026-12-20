@@ -1,3 +1,14 @@
+// Test strategy for internal/cli:
+//   - Verifies subcommand dispatch, version/help handling, exit-code mapping,
+//     config/env/flag precedence, gencert output, exec/check/script execution,
+//     UTF-8-safe LimitedBuffer truncation, completion flag parity, and secret
+//     redaction/auth hints.
+//   - Isolation: uses httptest.Server SOAP mocks, temp directories (t.TempDir /
+//     testutil.MakePrivateTempDir), in-memory buffers, and injected EnvLookup /
+//     PromptPassword hooks.
+//   - Key edge cases: non-zero remote exit codes, closed-port network errors,
+//     multi-byte UTF-8 truncation boundaries, and non-TTY/debug secret safety.
+//   - Platform notes: POSIX 0600 key permission assertions are skipped on Windows.
 package cli
 
 import (
@@ -22,9 +33,12 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/completion"
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 	"github.com/edsilegxrepo/winrm-cli/internal/probe"
+	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 )
+
+// --- Subcommand Dispatch, Validation & Help ---
 
 func TestVersionAndHelp(t *testing.T) {
 	for _, flag := range []string{"version", "--version", "-version"} {
@@ -140,6 +154,8 @@ func TestFlagParseErrorDoesNotPrintToStderr(t *testing.T) {
 		t.Fatalf("expected cli.Run not to duplicate flag parse error on stderr, got %q", errBuf.String())
 	}
 }
+
+// --- Mocked WinRM Execution, Check & Precedence ---
 
 func TestExecJSONAndCheckSubcommandAndAskPass(t *testing.T) {
 	b64Out := base64.StdEncoding.EncodeToString([]byte("alice\n"))
@@ -385,6 +401,8 @@ func TestExecPSFileJSONNonZeroAndCheckTextFail(t *testing.T) {
 	}
 }
 
+// --- Output Buffering, Completion Parity & Auth Hints ---
+
 func TestLimitedBufferTruncatesCleanly(t *testing.T) {
 	lb := &transport.LimitedBuffer{Max: 5}
 	if n, err := lb.Write([]byte("abc")); err != nil || n != 3 {
@@ -523,5 +541,22 @@ func TestCompletionFlagParity(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestWrapAuthHint(t *testing.T) {
+	cfg := config.Config{Auth: config.AuthCredSSP, Password: "SecretPassword123"}
+
+	got := wrapAuthHint(errors.New("create shell: credssp 0xC0000234 SecretPassword123"), cfg, config.ExitAuth)
+	if got == nil || !strings.Contains(got.Error(), "STATUS_ACCOUNT_LOCKED_OUT") || !strings.Contains(got.Error(), "[REDACTED]") || strings.Contains(got.Error(), "SecretPassword123") {
+		t.Fatalf("unexpected wrapped auth hint: %v", got)
+	}
+
+	if nonAuth := wrapAuthHint(errors.New("dial tcp timeout"), cfg, config.ExitNetwork); strings.Contains(nonAuth.Error(), "hint:") {
+		t.Fatalf("non-auth error should not include hint: %v", nonAuth)
+	}
+
+	if secErr := wrapAuthHint(secrets.ErrKeyAuth, cfg, config.ExitAuth); strings.Contains(secErr.Error(), "hint:") {
+		t.Fatalf("secrets.ErrKeyAuth should defer hint: %v", secErr)
 	}
 }

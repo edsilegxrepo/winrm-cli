@@ -1,3 +1,6 @@
+// Implementation of the upload and download subcommands, coordinating bounded,
+// SHA-256-verified chunked file transfers over WinRM with optional parallel
+// download shells and TTY-only inline progress reporting.
 package cli
 
 import (
@@ -12,6 +15,11 @@ import (
 	"golang.org/x/term"
 )
 
+// --- upload & download Subcommands ---
+
+// runTransfer parses transfer-specific and common flags, validates limits,
+// opens a RawClient session, attaches an inline progress callback when stderr
+// is an interactive terminal (and --json is off), and emits text or JSON output.
 func runTransfer(ctx context.Context, direction string, args []string, opts Options) error {
 	var (
 		localRoot     string
@@ -70,6 +78,8 @@ func runTransfer(ctx context.Context, direction string, args []string, opts Opti
 		RawClient:     rawClient,
 		NewRawClient:  func() (*transport.RawClient, error) { return transport.NewRawClient(cfg) },
 	}
+	// Only render ANSI carriage-return progress updates on interactive terminals
+	// and never mix them with structured --json output.
 	wroteProgress := false
 	if !cfg.JSON && opts.Stderr != nil {
 		if f, ok := opts.Stderr.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
@@ -79,6 +89,7 @@ func runTransfer(ctx context.Context, direction string, args []string, opts Opti
 				if total > 0 {
 					pct = min(done*100/total, 100)
 				}
+				// \x1b[K clears any leftover characters when line width shrinks.
 				_, _ = fmt.Fprintf(opts.Stderr, "\r%s: %s/%s (%d%%)\x1b[K", direction, formatBytes(done), formatBytes(total), pct)
 			}
 		}
@@ -90,12 +101,13 @@ func runTransfer(ctx context.Context, direction string, args []string, opts Opti
 	} else {
 		res, err = transfer.Download(ctx, nil, fs.Arg(0), fs.Arg(1), topts)
 	}
+	// Terminate the carriage-returned progress line before writing summary/errors.
 	if wroteProgress {
 		_, _ = fmt.Fprintln(opts.Stderr)
 	}
 	if err != nil {
 		code, _ := transport.ClassifyError(err)
-		return &config.ExitError{Code: code, Err: redactErr(err, cfg)}
+		return &config.ExitError{Code: code, Err: wrapAuthHint(err, cfg, code)}
 	}
 
 	if cfg.JSON {
@@ -108,6 +120,10 @@ func runTransfer(ctx context.Context, direction string, args []string, opts Opti
 	return nil
 }
 
+// --- Formatting Helpers ---
+
+// formatBytes renders byte counts using binary units (B, KiB, MiB) for transfer
+// progress display.
 func formatBytes(n int64) string {
 	switch {
 	case n >= 1024*1024:

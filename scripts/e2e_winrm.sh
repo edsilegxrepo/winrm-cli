@@ -7,7 +7,7 @@
 #   HOST=192.168.200.43 WINRM_USER=winrmtest CA=test/winrm-ca.crt ./scripts/e2e_winrm.sh
 #
 # Optional env vars:
-#   BIN             Path to winrm-cli binary         (default: ./bin/winrm-cli)
+#   BIN             Path to winrm-cli binary         (optional; built to temp if unset)
 #   HOST            Target hostname or IP            (default: 192.168.200.43)
 #   TLS_NAME        TLS SNI / server name override   (default: CS-MAIN-VM208 when HOST is default)
 #   CA              PEM CA/server cert path          (default: test/winrm-ca.crt)
@@ -38,6 +38,66 @@ fi
 CALLER_PWD="$PWD"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+IS_WINDOWS=0
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) IS_WINDOWS=1 ;;
+esac
+
+win_path() {
+  local p="$1"
+  if [[ "$IS_WINDOWS" -eq 1 ]] && command -v cygpath > /dev/null 2>&1; then
+    cygpath -m "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+win_bs_path() {
+  local p="$1"
+  if [[ "$IS_WINDOWS" -eq 1 ]] && command -v cygpath > /dev/null 2>&1; then
+    cygpath -w "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+if ! command -v jq > /dev/null 2>&1; then
+  echo "error: jq is required to run scripts/e2e_winrm.sh" >&2
+  exit 1
+fi
+
+restrict_private_dir() {
+  local d="$1"
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    MSYS_NO_PATHCONV=1 icacls "$(win_bs_path "$d")" /inheritance:r /grant:r "${USERNAME}:(OI)(CI)F" > /dev/null
+  else
+    chmod 0700 "$d"
+  fi
+}
+
+restrict_private_file() {
+  local f="$1" mode="${2:-0600}"
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    local perm="F"
+    if [[ "$mode" == "0400" ]]; then
+      perm="R"
+    fi
+    MSYS_NO_PATHCONV=1 icacls "$(win_bs_path "$f")" /inheritance:r /grant:r "${USERNAME}:${perm}" > /dev/null
+  else
+    chmod "$mode" "$f"
+  fi
+}
+
+broaden_file_acl() {
+  local f="$1"
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    # *S-1-5-32-545 = BUILTIN\Users (locale-independent well-known SID)
+    MSYS_NO_PATHCONV=1 icacls "$(win_bs_path "$f")" /inheritance:r /grant:r "${USERNAME}:F" /grant:r "*S-1-5-32-545:(R)" > /dev/null
+  else
+    chmod 0644 "$f"
+  fi
+}
+
 resolve_caller_path() {
   local p="$1"
   if [[ -z "$p" || "$p" = /* ]]; then
@@ -48,10 +108,9 @@ resolve_caller_path() {
 }
 
 # Resolve caller-supplied paths before changing into $REPO_ROOT.
+BIN_AUTO_BUILT=""
 if [[ -n "${BIN:-}" ]]; then
   BIN="$(resolve_caller_path "$BIN")"
-else
-  BIN="$REPO_ROOT/bin/winrm-cli"
 fi
 if [[ -n "${CA:-}" ]]; then
   CA="$(resolve_caller_path "$CA")"
@@ -69,6 +128,17 @@ if [[ -n "${CLIENT_KEY:-}" && "$CLIENT_KEY" != "$REPO_ROOT/test/client.pem" ]]; 
 fi
 if [[ -n "${KRB_CCACHE:-}" ]]; then
   KRB_CCACHE="$(resolve_caller_path "$KRB_CCACHE")"
+fi
+
+CA="$(win_path "$CA")"
+if [[ -n "${CLIENT_CERT:-}" ]]; then
+  CLIENT_CERT="$(win_path "$CLIENT_CERT")"
+fi
+if [[ -n "${CLIENT_KEY:-}" ]]; then
+  CLIENT_KEY="$(win_path "$CLIENT_KEY")"
+fi
+if [[ -n "${KRB_CCACHE:-}" ]]; then
+  KRB_CCACHE="$(win_path "$KRB_CCACHE")"
 fi
 
 HOST_SET="${HOST+x}"
@@ -95,8 +165,8 @@ BENCH_CONCURRENCY="${BENCH_CONCURRENCY:-}"
 
 cd "$REPO_ROOT"
 
-if [[ ! -x "$BIN" ]]; then
-  echo "error: binary not found or not executable: $BIN (run 'make build' first)" >&2
+if [[ -n "${BIN:-}" && ! -x "$BIN" ]]; then
+  echo "error: binary not found or not executable: $BIN" >&2
   exit 1
 fi
 if [[ ! -f "$CA" ]]; then
@@ -116,16 +186,37 @@ if [[ -n "${CLIENT_KEY:-}" && ! -f "$CLIENT_KEY" ]]; then
   exit 1
 fi
 
-TMPDIR_E2E="$(mktemp -d)"
+TMPDIR_E2E="$(win_path "$(mktemp -d)")"
+restrict_private_dir "$TMPDIR_E2E"
+SP_DIR_CLEANUP=""
 PASS=0
 FAIL=0
 SKIP=0
 
 cleanup() {
+  if [[ -n "$SP_DIR_CLEANUP" ]]; then
+    if [[ "$IS_WINDOWS" -eq 1 && -d "$SP_DIR_CLEANUP" ]]; then
+      MSYS_NO_PATHCONV=1 icacls "$(win_bs_path "$SP_DIR_CLEANUP")" /grant:r "${USERNAME}:(OI)(CI)F" /T > /dev/null 2>&1 || true
+    fi
+    rm -rf "$SP_DIR_CLEANUP"
+  fi
   rm -rf "$TMPDIR_E2E"
+  if [[ -n "$BIN_AUTO_BUILT" ]]; then
+    rm -f "$BIN_AUTO_BUILT"
+  fi
   unset WINRM_PASSWORD || true
 }
 trap cleanup EXIT
+
+if [[ -z "${BIN:-}" ]]; then
+  BIN="$TMPDIR_E2E/winrm-cli"
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    BIN="$TMPDIR_E2E/winrm-cli.exe"
+  fi
+  BIN_AUTO_BUILT="$BIN"
+  printf '==> [BUILD] %s\n' "$BIN"
+  go build -buildvcs=false -trimpath -o "$(win_path "$BIN")" ./cmd/winrm-cli
+fi
 
 if [[ -z "${WINRM_PASSWORD:-}" ]]; then
   read -r -s -p "Password for ${WINRM_USER}@${HOST}: " WINRM_PASSWORD
@@ -159,33 +250,11 @@ skip_test() {
 }
 
 check_json_ok() {
-  local outfile="$1"
-  if command -v python3 > /dev/null 2>&1; then
-    python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    d = json.load(f)
-assert d.get("ok") is True, d
-' "$outfile"
-  else
-    grep -Eq '"ok"[[:space:]]*:[[:space:]]*true([,}]|[[:space:]]|$)' "$outfile"
-  fi
+  jq -e '.ok == true' "$1" > /dev/null
 }
 
 check_exec_json_ok() {
-  local outfile="$1"
-  local want="$2"
-  if command -v python3 > /dev/null 2>&1; then
-    python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    d = json.load(f)
-assert d.get("exit_code") == 0, d
-assert sys.argv[2] in d.get("stdout", ""), d
-' "$outfile" "$want"
-  else
-    grep -Eq '"exit_code"[[:space:]]*:[[:space:]]*0([,}]|[[:space:]]|$)' "$outfile" && grep -qF "$want" "$outfile"
-  fi
+  jq -e --arg want "$2" '.exit_code == 0 and ((.stdout // "") | contains($want))' "$1" > /dev/null
 }
 
 COMMON_HTTPS=(--host "$HOST" --https --cacert "$CA" --timeout "$TIMEOUT" --username "$WINRM_USER" --password-env WINRM_PASSWORD)
@@ -194,8 +263,25 @@ if [[ -n "$TLS_NAME" ]]; then
 fi
 
 # 1. Diagnostic probe (NTLM over HTTPS implicit 5986, text output)
-run_test "check HTTPS/NTLM (text)" \
-  "$BIN" check "${COMMON_HTTPS[@]}" --auth ntlm
+# Fail fast on exit 5 (auth) so a bad password does not send ~15 more attempts
+# and trigger Windows account lockout (STATUS_ACCOUNT_LOCKED_OUT / 0xC0000234).
+NTLM_PREFLIGHT_AUTH_FAILED=0
+run_ntlm_preflight() {
+  local rc=0
+  "$BIN" check "${COMMON_HTTPS[@]}" --auth ntlm || rc=$?
+  if [[ "$rc" -eq 5 ]]; then
+    NTLM_PREFLIGHT_AUTH_FAILED=1
+  fi
+  return "$rc"
+}
+run_test "check HTTPS/NTLM (text)" run_ntlm_preflight
+if [[ "$NTLM_PREFLIGHT_AUTH_FAILED" -eq 1 ]]; then
+  printf '\nerror: initial password authentication failed (exit 5); aborting remaining tests to avoid locking out %s@%s\n' "$WINRM_USER" "$HOST" >&2
+  printf '\n========================================\n'
+  printf 'E2E Summary: %d passed, %d failed, %d skipped (aborted early)\n' "$PASS" "$FAIL" "$SKIP"
+  printf '========================================\n'
+  exit 1
+fi
 
 # 2. Diagnostic probe (Basic over HTTPS, JSON output)
 test_check_basic_json() {
@@ -208,7 +294,7 @@ run_test "check HTTPS/Basic (json)" test_check_basic_json
 # 3. Basic over HTTPS + trailing args + JSON output
 test_exec_basic_json() {
   local out="$TMPDIR_E2E/exec.json"
-  "$BIN" exec "${COMMON_HTTPS[@]}" --auth basic --json -- cmd /c echo winrm-e2e-ok > "$out" || return $?
+  MSYS_NO_PATHCONV=1 "$BIN" exec "${COMMON_HTTPS[@]}" --auth basic --json -- cmd /c echo winrm-e2e-ok > "$out" || return $?
   check_exec_json_ok "$out" "winrm-e2e-ok"
 }
 run_test "exec HTTPS/Basic trailing args (json)" test_exec_basic_json
@@ -241,7 +327,7 @@ run_test "exec --powershell" \
 
 # 7. PowerShell from file (--ps-file with valid --script-sha256 pin)
 printf "Write-Output 'ps-file-ok'\r\n" > "$TMPDIR_E2E/smoke.ps1"
-chmod 0644 "$TMPDIR_E2E/smoke.ps1"
+restrict_private_file "$TMPDIR_E2E/smoke.ps1" 0644
 test_ps_file() {
   local smoke_sha out
   if command -v sha256sum > /dev/null 2>&1; then
@@ -266,7 +352,7 @@ test_large_ps_file() {
     done
     printf "Write-Output 'large-ps-file-ok'\r\n"
   } > "$TMPDIR_E2E/large.ps1"
-  chmod 0644 "$TMPDIR_E2E/large.ps1"
+  restrict_private_file "$TMPDIR_E2E/large.ps1" 0644
   "$BIN" upload "${COMMON_HTTPS[@]}" --auth ntlm --local-root "$TMPDIR_E2E" --force large.ps1 "$remote_ps" > /dev/null || return $?
   if ! out="$("$BIN" exec "${COMMON_HTTPS[@]}" --auth ntlm -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$remote_ps")"; then
     rc=$?
@@ -282,7 +368,7 @@ run_test "upload + exec large .ps1 (>16 KiB via -File)" test_large_ps_file
 
 # 8. Batch script (--dry-run + single-shell execution)
 printf "# e2e batch\nhostname\nwhoami\n" > "$TMPDIR_E2E/batch.txt"
-chmod 0644 "$TMPDIR_E2E/batch.txt"
+restrict_private_file "$TMPDIR_E2E/batch.txt" 0644
 run_test "script --dry-run" \
   "$BIN" script --script-root "$TMPDIR_E2E" --dry-run batch.txt
 run_test "script (single shell)" \
@@ -290,21 +376,10 @@ run_test "script (single shell)" \
 
 # 9. Upload / download round-trip (34 B JSON + overwrite guard + 0 B + 2 MiB parallel path, with cleanup)
 printf 'winrm-smoke-test-%s\n' "$(date -u +%Y%m%dT%H%M%SZ)" > "$TMPDIR_E2E/upload.txt"
-chmod 0644 "$TMPDIR_E2E/upload.txt"
+restrict_private_file "$TMPDIR_E2E/upload.txt" 0644
 REMOTE_FILE="${REMOTE_TMP}\\winrm-e2e-smoke-$$.txt"
 check_transfer_json_ok() {
-  local outfile="$1"
-  if command -v python3 > /dev/null 2>&1; then
-    python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    d = json.load(f)
-assert d.get("verified") is True, d
-assert d.get("error_code") == "ok", d
-' "$outfile"
-  else
-    grep -Eq '"verified"[[:space:]]*:[[:space:]]*true' "$outfile" && grep -Eq '"error_code"[[:space:]]*:[[:space:]]*"ok"' "$outfile"
-  fi
+  jq -e '.verified == true and .error_code == "ok"' "$1" > /dev/null
 }
 test_transfer() {
   local rc=0
@@ -336,7 +411,8 @@ test_transfer_empty_and_parallel() {
   local esc_par="${par_remote//\'/\'\'}"
   : > "$TMPDIR_E2E/empty.bin"
   head -c $((2 * 1024 * 1024)) /dev/urandom > "$TMPDIR_E2E/par2m.bin" || return $?
-  chmod 0644 "$TMPDIR_E2E/empty.bin" "$TMPDIR_E2E/par2m.bin"
+  restrict_private_file "$TMPDIR_E2E/empty.bin" 0644
+  restrict_private_file "$TMPDIR_E2E/par2m.bin" 0644
 
   if ! "$BIN" upload "${COMMON_HTTPS[@]}" --auth ntlm --local-root "$TMPDIR_E2E" --force empty.bin "$empty_remote" ||
     ! "$BIN" download "${COMMON_HTTPS[@]}" --auth ntlm --local-root "$TMPDIR_E2E" --force "$empty_remote" empty-dl.bin ||
@@ -373,16 +449,7 @@ assert_exit() {
 test_script_json_and_guards() {
   local out="$TMPDIR_E2E/script.json"
   "$BIN" script "${COMMON_HTTPS[@]}" --auth ntlm --script-root "$TMPDIR_E2E" --json batch.txt > "$out" || return $?
-  if command -v python3 > /dev/null 2>&1; then
-    python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    d = json.load(f)
-assert d.get("exit_code") == 0 and d.get("error_code") == "ok", d
-' "$out" || return $?
-  else
-    grep -Eq '"error_code"[[:space:]]*:[[:space:]]*"ok"' "$out" || return $?
-  fi
+  jq -e '.exit_code == 0 and .error_code == "ok"' "$out" > /dev/null || return $?
   assert_exit 2 "$BIN" script --script-root "$TMPDIR_E2E" --dry-run ../escape.txt || return $?
   assert_exit 7 "$BIN" script --script-root "$TMPDIR_E2E" --script-sha256 "$(printf '0%.0s' {1..64})" --dry-run batch.txt || return $?
   return 0
@@ -392,7 +459,7 @@ run_test "script --json, traversal guard, and bad SHA-256 pin (exit 2/7)" test_s
 test_remote_exit_and_granular_codes() {
   local out="$TMPDIR_E2E/exit42.json"
   local rc=0
-  if "$BIN" exec "${COMMON_HTTPS[@]}" --auth ntlm --json -- cmd /c exit 42 > "$out"; then
+  if MSYS_NO_PATHCONV=1 "$BIN" exec "${COMMON_HTTPS[@]}" --auth ntlm --json -- cmd /c exit 42 > "$out"; then
     rc=0
   else
     rc=$?
@@ -401,16 +468,7 @@ test_remote_exit_and_granular_codes() {
     echo "error: expected remote exit code 42, got $rc" >&2
     return 1
   fi
-  if command -v python3 > /dev/null 2>&1; then
-    python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    d = json.load(f)
-assert d.get("exit_code") == 42 and d.get("error_code") == "remote_exit", d
-' "$out" || return $?
-  else
-    grep -Eq '"error_code"[[:space:]]*:[[:space:]]*"remote_exit"' "$out" || return $?
-  fi
+  jq -e '.exit_code == 42 and .error_code == "remote_exit"' "$out" > /dev/null || return $?
   assert_exit 2 "$BIN" check --host "$HOST" --require-https --auth ntlm --username "$WINRM_USER" --password-env WINRM_PASSWORD || return $?
   assert_exit 3 "$BIN" check --host 127.0.0.1 --port 1 --timeout 3s --auth basic --username u --password-env WINRM_PASSWORD || return $?
   assert_exit 4 "$BIN" check --host "$HOST" --https --timeout "$TIMEOUT" --auth ntlm --username "$WINRM_USER" --password-env WINRM_PASSWORD || return $?
@@ -421,46 +479,17 @@ run_test "remote exit 42 and granular exit codes (2/3/4)" test_remote_exit_and_g
 test_config_file_perms() {
   local cfg_ok="$TMPDIR_E2E/winrm-ok.json"
   local cfg_bad="$TMPDIR_E2E/winrm-bad.json"
-  if command -v python3 > /dev/null 2>&1; then
-    python3 -c '
-import json, sys
-cfg = {
-    "host": sys.argv[1],
-    "https": True,
-    "require_https": True,
-    "cacert": sys.argv[2],
-    "auth": "ntlm",
-    "username": sys.argv[3],
-    "password_env": "WINRM_PASSWORD",
-    "timeout": sys.argv[4],
-}
-if sys.argv[5]:
-    cfg["tls_server_name"] = sys.argv[5]
-with open(sys.argv[6], "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2)
-' "$HOST" "$CA" "$WINRM_USER" "$TIMEOUT" "$TLS_NAME" "$cfg_ok" || return $?
-  else
-    local tls_line=""
-    if [[ -n "$TLS_NAME" ]]; then
-      tls_line="\"tls_server_name\": \"$TLS_NAME\","
-    fi
-    cat > "$cfg_ok" << EOF
-{
-  "host": "$HOST",
-  "https": true,
-  "require_https": true,
-  "cacert": "$CA",
-  $tls_line
-  "auth": "ntlm",
-  "username": "$WINRM_USER",
-  "password_env": "WINRM_PASSWORD",
-  "timeout": "$TIMEOUT"
-}
-EOF
-  fi
+  jq -n \
+    --arg host "$HOST" \
+    --arg ca "$CA" \
+    --arg user "$WINRM_USER" \
+    --arg timeout "$TIMEOUT" \
+    --arg tls "$TLS_NAME" \
+    '{host: $host, https: true, require_https: true, cacert: $ca, auth: "ntlm", username: $user, password_env: "WINRM_PASSWORD", timeout: $timeout}
+     + (if $tls != "" then {tls_server_name: $tls} else {} end)' > "$cfg_ok" || return $?
   cp "$cfg_ok" "$cfg_bad"
-  chmod 0600 "$cfg_ok"
-  chmod 0644 "$cfg_bad"
+  restrict_private_file "$cfg_ok" 0600
+  broaden_file_acl "$cfg_bad"
   "$BIN" check --config "$cfg_ok" --json > /dev/null || return $?
   assert_exit 2 "$BIN" check --config "$cfg_bad" --json || return $?
   return 0
@@ -527,67 +556,21 @@ else
 fi
 
 # 12b. secretprotector local secret protection (encrypted_password, encrypted_proxy, AAD, negative exit codes)
-sp_json_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  printf '%s' "$s"
-}
-
 sp_write_cfg() {
   local dst="$1" ct="$2" kf="$3" proxy_ct="${4:-}"
-  if command -v python3 > /dev/null 2>&1; then
-    python3 -c '
-import json, sys
-cfg = {
-    "host": sys.argv[1],
-    "https": True,
-    "require_https": True,
-    "cacert": sys.argv[2],
-    "auth": "ntlm",
-    "username": sys.argv[3],
-    "encrypted_password": sys.argv[4],
-    "master_key_file": sys.argv[5],
-    "timeout": sys.argv[6],
-}
-if sys.argv[7]:
-    cfg["tls_server_name"] = sys.argv[7]
-if sys.argv[8]:
-    cfg["encrypted_proxy"] = sys.argv[8]
-with open(sys.argv[9], "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2)
-' "$HOST" "$CA" "$WINRM_USER" "$ct" "$kf" "$TIMEOUT" "$TLS_NAME" "$proxy_ct" "$dst" || return $?
-  else
-    local host_e ca_e user_e ct_e kf_e to_e tls_line="" proxy_line=""
-    host_e="$(sp_json_escape "$HOST")"
-    ca_e="$(sp_json_escape "$CA")"
-    user_e="$(sp_json_escape "$WINRM_USER")"
-    ct_e="$(sp_json_escape "$ct")"
-    kf_e="$(sp_json_escape "$kf")"
-    to_e="$(sp_json_escape "$TIMEOUT")"
-    if [[ -n "$TLS_NAME" ]]; then
-      tls_line="\"tls_server_name\": \"$(sp_json_escape "$TLS_NAME")\","
-    fi
-    if [[ -n "$proxy_ct" ]]; then
-      proxy_line="\"encrypted_proxy\": \"$(sp_json_escape "$proxy_ct")\","
-    fi
-    cat > "$dst" << EOF
-{
-  "host": "$host_e",
-  "https": true,
-  "require_https": true,
-  "cacert": "$ca_e",
-  $tls_line
-  $proxy_line
-  "auth": "ntlm",
-  "username": "$user_e",
-  "encrypted_password": "$ct_e",
-  "master_key_file": "$kf_e",
-  "timeout": "$to_e"
-}
-EOF
-  fi
-  chmod 0600 "$dst"
+  jq -n \
+    --arg host "$HOST" \
+    --arg ca "$CA" \
+    --arg user "$WINRM_USER" \
+    --arg ct "$ct" \
+    --arg kf "$kf" \
+    --arg timeout "$TIMEOUT" \
+    --arg tls "$TLS_NAME" \
+    --arg pct "$proxy_ct" \
+    '{host: $host, https: true, require_https: true, cacert: $ca, auth: "ntlm", username: $user, encrypted_password: $ct, master_key_file: $kf, timeout: $timeout}
+     + (if $tls != "" then {tls_server_name: $tls} else {} end)
+     + (if $pct != "" then {encrypted_proxy: $pct} else {} end)' > "$dst" || return $?
+  restrict_private_file "$dst" 0600
 }
 
 sp_assert_fail_json() {
@@ -599,37 +582,23 @@ sp_assert_fail_json() {
     echo "error: expected exit $want_rc, got $got_rc (output: $(cat "$outfile"))" >&2
     return 1
   fi
-  if command -v python3 > /dev/null 2>&1; then
-    python3 -c '
-import json, sys
-want_code, path, leak_ct, leak_pw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-with open(path, encoding="utf-8") as f:
-    raw = f.read()
-assert leak_pw == "" or leak_pw not in raw, "output leaked plaintext password"
-assert leak_ct == "" or leak_ct not in raw, "output leaked ciphertext"
-d = json.loads(raw)
-assert d.get("error_code") == want_code, d
-if want_code in ("auth", "integrity", "local_io"):
-    assert d.get("stages") and d["stages"][0].get("hint"), d
-' "$want_code" "$outfile" "$leak_ct" "$WINRM_PASSWORD" || return $?
-  else
-    grep -Fq "\"error_code\": \"$want_code\"" "$outfile" || {
-      echo "error: missing error_code=$want_code in $outfile" >&2
-      return 1
-    }
-    ! grep -Fq "$WINRM_PASSWORD" "$outfile" || {
-      echo "error: output leaked plaintext password" >&2
-      return 1
-    }
-    ! grep -Fq "$leak_ct" "$outfile" || {
-      echo "error: output leaked ciphertext" >&2
-      return 1
-    }
-  fi
+  jq -e \
+    --arg want "$want_code" \
+    --arg ct "$leak_ct" \
+    --arg pw "$WINRM_PASSWORD" \
+    '.error_code == $want
+     and (if ($want | IN("auth", "integrity", "local_io")) then ((.stages[0].hint // "") | length) > 0 else true end)
+     and (($ct == "") or (tojson | contains($ct) | not))
+     and (($pw == "") or (tojson | contains($pw) | not))' "$outfile" > /dev/null
 }
 
 test_secretprotector_e2e() {
   local sp_dir="$TMPDIR_E2E/sp"
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    # secretprotector deliberately rejects %TEMP% even with strict DACLs; place keys outside %TEMP%.
+    sp_dir="$(win_path "$REPO_ROOT/.e2e_sp_tmp.$$")"
+    SP_DIR_CLEANUP="$sp_dir"
+  fi
   local key_ok="$sp_dir/master.key"
   local key_wrong="$sp_dir/wrong.key"
   local key_open="$sp_dir/open.key"
@@ -641,13 +610,14 @@ test_secretprotector_e2e() {
   local enc_pw enc_proxy tampered_pw tampered_proxy out
   local sp_env=(env -u WINRM_PASSWORD -u SECRETPROTECTOR_MASTER_KEY -u WINRM_MASTER_KEY_FILE -u WINRM_MASTER_KEY_ENV -u WINRM_CONFIG)
   mkdir -p "$sp_dir"
-  chmod 0700 "$sp_dir"
+  restrict_private_dir "$sp_dir"
 
   openssl rand -hex 32 > "$key_ok" || return $?
   openssl rand -hex 32 > "$key_wrong" || return $?
   cp "$key_ok" "$key_open" || return $?
-  chmod 0400 "$key_ok" "$key_wrong"
-  chmod 0644 "$key_open"
+  restrict_private_file "$key_ok" 0400
+  restrict_private_file "$key_wrong" 0400
+  broaden_file_acl "$key_open"
 
   # Encrypt via winrm-cli encrypt-secret (canonical lowercased host/user AAD)
   enc_pw="$(printf '%s\n' "$WINRM_PASSWORD" | "${sp_env[@]}" "$BIN" encrypt-secret --master-key-file "$key_ok" --host "$HOST" --username "$WINRM_USER")" || return $?
@@ -660,7 +630,7 @@ test_secretprotector_e2e() {
 
   # Positive: check + exec authenticate with encrypted_password (without WINRM_PASSWORD in env)
   "${sp_env[@]}" "$BIN" check --config "$cfg_ok" --json > /dev/null || return $?
-  out="$("${sp_env[@]}" "$BIN" exec --config "$cfg_ok" -- cmd /c echo sp-e2e-ok)" || return $?
+  out="$(MSYS_NO_PATHCONV=1 "${sp_env[@]}" "$BIN" exec --config "$cfg_ok" -- cmd /c echo sp-e2e-ok)" || return $?
   [[ "$out" == *"sp-e2e-ok"* ]] || {
     echo "error: unexpected exec output: $out" >&2
     return 1
@@ -738,7 +708,7 @@ if [[ "$BENCH_MB" != "0" ]]; then
       bench_timeout=120
     fi
     head -c $((BENCH_MB * 1024 * 1024)) /dev/urandom > "$TMPDIR_E2E/bench.bin" || return $?
-    chmod 0644 "$TMPDIR_E2E/bench.bin"
+    restrict_private_file "$TMPDIR_E2E/bench.bin" 0644
     local env_args=()
     if [[ -n "$BENCH_ENVELOPE" ]]; then
       env_args=(--envelope-size "$BENCH_ENVELOPE")

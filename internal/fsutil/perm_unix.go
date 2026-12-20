@@ -1,11 +1,19 @@
 //go:build !windows
 
+// Unix implementation of pre-open and post-open POSIX permission validation and
+// owner-only file restriction for config and script files.
+//
+// Config files disallow any group/other access bits (0o077), while script files
+// disallow group/other write bits (0o022). RestrictPrivateFile enforces 0600 on
+// an already-opened descriptor.
 package fsutil
 
 import (
 	"fmt"
 	"os"
 )
+
+// --- Config Permission Checks ---
 
 // CheckConfigPreOpen validates Unix POSIX permission bits on a config file before open (mode 0600 or stricter).
 func CheckConfigPreOpen(info os.FileInfo, path string) error {
@@ -23,6 +31,8 @@ func CheckConfigFile(_ *os.File, info os.FileInfo, path string) error {
 	return nil
 }
 
+// --- Script Permission Checks ---
+
 // CheckScriptPreOpen validates Unix POSIX permission bits on a script file before open (no group/world write).
 func CheckScriptPreOpen(info os.FileInfo, path string) error {
 	if info.Mode().Perm()&0o022 != 0 {
@@ -38,6 +48,8 @@ func CheckScriptFile(_ *os.File, info os.FileInfo, path string) error {
 	}
 	return nil
 }
+
+// --- Private File Restriction ---
 
 // RestrictPrivateFile locks an opened private file to owner-only read/write (0600 on Unix).
 func RestrictPrivateFile(f *os.File) error {

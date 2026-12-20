@@ -1,3 +1,19 @@
+// Package fsutil provides cross-platform filesystem confinement, durability, and
+// permission enforcement helpers for reading untrusted scripts/configs and writing
+// sensitive files safely.
+//
+// Core components:
+//   - ConfinePath: canonicalizes a root directory and ensures candidate paths stay
+//     strictly inside it without resolving leaf symlinks.
+//   - WriteNewFile, WriteAtomicScoped, StreamAtomicScoped: os.Root-scoped atomic
+//     writers with owner-only permission hardening, fsync durability, and rollback.
+//   - CheckConfig*/CheckScript*/RestrictPrivateFile (perm_unix.go, perm_windows.go):
+//     POSIX mode checks on Unix and handle-based NTFS DACL inspection/hardening on Windows.
+//   - syncDir (sync_unix.go, sync_windows.go): parent directory fsync after atomic commits.
+//
+// Data flow: callers confine paths with ConfinePath, open the returned evalRoot via
+// os.OpenRoot, validate existing files via pre-open/post-open checks, or persist new
+// files via WriteNewFile/WriteAtomicScoped/StreamAtomicScoped.
 package fsutil
 
 import (
@@ -10,10 +26,13 @@ import (
 	"strings"
 )
 
+// --- Path Confinement ---
+
 // ConfinePath resolves rootDir (defaulting to cwd) via EvalSymlinks, verifies it is a
 // directory, and confirms rawPath resolves strictly inside evalRoot without escaping via
 // ".." or symlinked leaf paths. Returns the canonical root and relative path.
 func ConfinePath(rootDir, rawPath, label string) (evalRoot, relPath string, err error) {
+	// Reject embedded NUL bytes before passing paths to OS calls.
 	if strings.ContainsRune(rawPath, '\x00') {
 		return "", "", fmt.Errorf("%s path contains NUL byte", label)
 	}
@@ -57,6 +76,7 @@ func ConfinePath(rootDir, rawPath, label string) (evalRoot, relPath string, err 
 	if err != nil {
 		return "", "", fmt.Errorf("compute relative path for %q: %w", rawPath, err)
 	}
+	// Reject escaping segments (".."), foreign absolute results, and the root itself.
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", "", fmt.Errorf("%s path %q escapes allowed root %q", label, rawPath, evalRoot)
 	}
@@ -66,6 +86,8 @@ func ConfinePath(rootDir, rawPath, label string) (evalRoot, relPath string, err 
 	return evalRoot, rel, nil
 }
 
+// --- Random Naming ---
+
 // RandomHex8 returns 16 lowercase hex characters from crypto/rand.
 func RandomHex8() (string, error) {
 	var b [8]byte
@@ -74,6 +96,8 @@ func RandomHex8() (string, error) {
 	}
 	return hex.EncodeToString(b[:]), nil
 }
+
+// --- Scoped Atomic Writes ---
 
 // WriteNewFile creates a brand-new file inside root using O_EXCL, enforces owner-only
 // permissions (including protected NTFS DACL on Windows) when perm&0o077 == 0, and
@@ -85,6 +109,10 @@ func WriteNewFile(root *os.Root, name string, data []byte, perm os.FileMode) err
 	})
 }
 
+// writeNewFileFunc opens name inside root with O_CREATE|O_EXCL, applies permission
+// hardening before writing any payload bytes, calls writeFn, syncs, and closes.
+// If any step fails before commit completes, the deferred cleanup closes the handle
+// and removes the partial file from root.
 func writeNewFileFunc(root *os.Root, name string, access int, perm os.FileMode, writeFn func(*os.File) error) error {
 	f, err := root.OpenFile(name, access|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
@@ -104,6 +132,7 @@ func writeNewFileFunc(root *os.Root, name string, access int, perm os.FileMode, 
 		}
 	}()
 
+	// Enforce restrictive owner-only ACL/mode before writing sensitive bytes.
 	if perm&0o077 == 0 {
 		if err := RestrictPrivateFile(f); err != nil {
 			return err
@@ -114,6 +143,7 @@ func writeNewFileFunc(root *os.Root, name string, access int, perm os.FileMode, 
 	if err := writeFn(f); err != nil {
 		return err
 	}
+	// Flush file data/metadata to stable storage before closing and committing.
 	if err := f.Sync(); err != nil {
 		return err
 	}
@@ -156,12 +186,14 @@ func StreamAtomicScoped(root *os.Root, relPath string, perm os.FileMode, force b
 		return err
 	}
 	if force {
+		// Atomic replace within the same directory inside os.Root.
 		if err := root.Rename(tmpRel, relPath); err != nil {
 			_ = root.Remove(tmpRel)
 			return err
 		}
 		return syncDir(root, dirRel)
 	}
+	// Hard-link commit guarantees atomic no-overwrite semantics even if relPath races.
 	if err := root.Link(tmpRel, relPath); err != nil {
 		_ = root.Remove(tmpRel)
 		if errors.Is(err, os.ErrExist) {

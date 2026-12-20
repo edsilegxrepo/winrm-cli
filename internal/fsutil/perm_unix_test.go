@@ -1,5 +1,12 @@
 //go:build !windows
 
+// Tests for Unix POSIX config/script permission checks and RestrictPrivateFile.
+//
+// Strategy:
+//   - Uses t.TempDir() with explicit os.Chmod(0o666) to bypass process umask.
+//   - Verifies both pre-open and post-open checks accept 0600, reject overly open
+//     modes (0077 for configs, 0022 for scripts), and that RestrictPrivateFile tightens to 0600.
+//   - Platform notes: compiled and run on non-Windows targets only.
 package fsutil
 
 import (
@@ -8,6 +15,8 @@ import (
 	"strings"
 	"testing"
 )
+
+// --- Unix Permission Check Tests ---
 
 func TestUnixPermissionChecksAndRestrict(t *testing.T) {
 	dir := t.TempDir()

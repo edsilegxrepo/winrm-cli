@@ -1,3 +1,13 @@
+// Test strategy:
+//   - Verifies all probe stages (DNS, TCP, TLS, auth_shell), proxy CONNECT
+//     tunneling, Kerberos config/ccache validation, report exit codes, text/JSON
+//     formatting, and zero secret leakage across errors and outputs.
+//   - Uses loopback httptest servers, raw TCP CONNECT mocks, net.Pipe, and
+//     t.TempDir() fixtures (self-signed certs, synthetic krb5.conf and CCache v4).
+//   - Key edge cases: expiring (<30d), expired, and not-yet-valid certs (even
+//     with --insecure), wrong CA, prebuffered CONNECT bytes, and DNS skip behind
+//     proxies.
+//   - Platform notes: OS-independent; uses loopback port 1 and nonexistent.invalid.local.
 package probe
 
 import (
@@ -27,8 +37,12 @@ import (
 	"time"
 
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 )
 
+// --- Test Helpers ---
+
+// mockProbeHandler answers WS-Man Create and Delete requests for read-only probe tests.
 func mockProbeHandler(w http.ResponseWriter, r *http.Request) {
 	bodyBytes, _ := io.ReadAll(r.Body)
 	body := string(bodyBytes)
@@ -42,6 +56,8 @@ func mockProbeHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 	}
 }
+
+// --- End-to-End Probe Scenarios ---
 
 func TestProbeHTTPSSuccessAndNoSecretLeak(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(mockProbeHandler))
@@ -226,6 +242,8 @@ func TestProbeHTTPProxyCONNECTAndDNSSkip(t *testing.T) {
 	}
 }
 
+// --- Kerberos & TLS Certificate Fixtures ---
+
 func TestProbeKerberosInvalidConfigAndCredSSPWarn(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(mockProbeHandler))
 	defer srv.Close()
@@ -253,6 +271,7 @@ func TestProbeKerberosInvalidConfigAndCredSSPWarn(t *testing.T) {
 	}
 }
 
+// makeSelfSignedTLSCert generates an ECDSA P-256 self-signed server/CA cert for loopback TLS tests.
 func makeSelfSignedTLSCert(t *testing.T, notAfter time.Time, ip net.IP) (tls.Certificate, []byte) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -334,6 +353,7 @@ func TestProbeExpiringCertWarnsAndWrongCAFails(t *testing.T) {
 	}
 }
 
+// writeExpiredCCacheV4 writes a minimal MIT Kerberos CCache v4 file with one expired TGT.
 func writeExpiredCCacheV4(t *testing.T, path string) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -498,6 +518,8 @@ func TestProbeTLSIncludesIPSANAndFailsExpiredCert(t *testing.T) {
 	}
 }
 
+// --- Proxy Tunneling, Formatting & Exit Codes ---
+
 func TestBufferedConnDrainsPrebufferedBytes(t *testing.T) {
 	clientSide, serverSide := net.Pipe()
 	defer func() { _ = clientSide.Close() }()
@@ -615,12 +637,12 @@ func TestDialViaHTTPProxyAndFormatText(t *testing.T) {
 }
 
 func TestAuthHintsRedactProxyAndDialFailures(t *testing.T) {
-	// authHint covers every auth mode.
+	// transport.DiagnoseAuthError covers every auth mode.
 	for _, mode := range []config.AuthMode{
 		config.AuthBasic, config.AuthNTLM, config.AuthKerberos, config.AuthCredSSP, config.AuthCert, config.AuthMode("other"),
 	} {
-		if h := authHint(config.Config{Auth: mode}); h == "" {
-			t.Errorf("authHint(%q) returned empty string", mode)
+		if h := transport.DiagnoseAuthError(nil, mode); h == "" {
+			t.Errorf("DiagnoseAuthError(nil, %q) returned empty string", mode)
 		}
 	}
 

@@ -1,5 +1,11 @@
 //go:build windows
 
+// Test strategy for Windows key-file fixtures:
+//   - Provides platform-specific helpers consumed by secrets_test.go on Windows hosts.
+//   - Isolation: places protected key files in a private directory under the working directory
+//     (outside %TEMP%) via testutil.MakePrivateTempDirInWD to satisfy libsecsecrets location checks.
+//   - Edge cases: uses t.TempDir() deliberately to trigger ErrInsecureLocation and grants a Users
+//     read ACE via testutil.GrantUsersReadACE to trigger ErrInsecurePermissions.
 package secrets
 
 import (
@@ -10,11 +16,15 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
 
+// --- Windows Key File Helpers ---
+
+// makeProtectedKeyDir creates a private temporary directory outside %TEMP% for valid key files.
 func makeProtectedKeyDir(t *testing.T) string {
 	t.Helper()
 	return testutil.MakePrivateTempDirInWD(t, "winrm_secrets_test_")
 }
 
+// makeInsecureKeyFile writes a key file inside t.TempDir() to trigger Windows ErrInsecureLocation.
 func makeInsecureKeyFile(t *testing.T, content []byte) string {
 	t.Helper()
 	// Placing a key file inside t.TempDir() triggers Windows ErrInsecureLocation
@@ -26,6 +36,8 @@ func makeInsecureKeyFile(t *testing.T, content []byte) string {
 	return path
 }
 
+// makeBroadACLKeyFile creates a key file in a protected directory and grants Users read access
+// to trigger Windows ErrInsecurePermissions.
 func makeBroadACLKeyFile(t *testing.T, content []byte) string {
 	t.Helper()
 	dir := makeProtectedKeyDir(t)

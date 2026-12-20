@@ -1,6 +1,6 @@
 # Architecture Documentation (`winrm-cli`)
 
-Technical architecture reference for `github.com/edsilegxrepo/winrm-cli` (v2.0.0, **Go 1.27+**) — a modular, pure-Go command-line client for WinRM/WinRS remote command execution, read-only diagnostics, sanitized batch scripts, chunked/parallel file transfers, client certificate generation, and shell completions.
+Technical architecture reference for `github.com/edsilegxrepo/winrm-cli` (v2.1.0, **Go 1.27+**) — a modular, pure-Go command-line client for WinRM/WinRS remote command execution, read-only diagnostics, sanitized batch scripts, chunked/parallel file transfers, local secret protection (`secretprotector`), client certificate generation, and shell completions.
 
 ---
 
@@ -84,8 +84,9 @@ flowchart TD
    - `script` → `script.LoadFile` / `ParseCommands` → `dry-run` preview or `script.RunBatch` (single reused shell)
    - `upload` / `download` → `fsutil.ConfinePath` + `os.Root` → `transfer.Upload` / `transfer.Download` (via `transport.RawClient`)
    - `gencert` → `certgen.Generate` → `certgen.WriteFiles` (atomic `os.Root`, mode `0600` key)
+   - `encrypt-secret` → `secrets.HostUserAAD` (or `--aad`) → `secrets.Encrypt` (`v1:gcm:` AES-256-GCM)
    - `completion` → `completion.Generate` (`bash` | `zsh` | `fish`)
-4. **Error Classification & Output:** Returned errors pass through `transport.ClassifyError` (`ExitError` code `2–9` + label) and `transport.RedactSecrets`, emitting structured `--json` or concise stderr diagnostics.
+4. **Error Classification & Output:** Returned errors pass through `transport.ClassifyError` (`ExitError` code `2–9` + label), `transport.RedactSecrets`, and (for `ExitAuth`) `transport.DiagnoseAuthError` (NTSTATUS, Kerberos KDC/AP, cert/TLS, HTTP `401` vs `403`), emitting structured `--json` or concise stderr diagnostics.
 
 ### Sequence Diagrams
 
@@ -213,7 +214,7 @@ sequenceDiagram
 | `Makefile` + `../../private/devops/build_tasks/build_go.sh` | DRY build/lint/test/package/clean orchestrator consuming `build.json`; outputs static binaries outside the repo (`$BIN_DIR`). |
 | `build.json` | Single source of truth for package name, version (`2.1.0`), entrypoint (`./cmd/winrm-cli`), `version_pkg`, `cgo: false`, metadata. |
 | `scripts/runtests.sh` | Portable CI gate: Linux+Windows `go vet`, `-race` tests, `>=80.0%` coverage enforcement, optional linters (`golangci-lint`, `staticcheck`, `gosec`, `nilness`, `shellcheck`), optional E2E. |
-| `scripts/e2e_winrm.sh` | 21-scenario live Windows smoke, auth, secrets, transfer, policy, and stress benchmark runner (`bash`, `openssl`, `cmp`, optional `python3`). |
+| `scripts/e2e_winrm.sh` | 21-scenario live Windows/Linux E2E & benchmark runner via `make e2e` (`bash`, `jq`, `openssl`, `cmp`; auto-builds temp binary, fails fast on initial NTLM exit `5` to avoid account lockout, uses `icacls`/`cygpath` on Windows). |
 | `scripts/winrm_env_setup.ps1` | Disposable lab VM provisioning script (requires Windows PowerShell 5.1 `powershell.exe`, **not** `pwsh.exe`). |
 | Runtime OS dependencies | **None** for static Linux/Windows binaries (`CGO_ENABLED=0`); Kerberos mode additionally requires `krb5.conf` and a TGT cache (`kinit`) or domain credentials. |
 

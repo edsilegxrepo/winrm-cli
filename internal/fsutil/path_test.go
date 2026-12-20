@@ -1,3 +1,12 @@
+// Tests for path confinement, random temp suffix generation, and os.Root atomic writes.
+//
+// Strategy:
+//   - Isolates filesystem operations in t.TempDir() opened via os.OpenRoot.
+//   - Verifies traversal, absolute escape, root-self, NUL byte, non-dir root, and
+//     symlinked-root / symlinked-leaf handling in ConfinePath.
+//   - Verifies O_EXCL overwrite protection, force-replace atomicity, nested subdirs,
+//     hard-link no-overwrite commits, and temp-file rollback on write/rename failures.
+//   - Platform notes: POSIX mode assertions and symlink creation tests are skipped on Windows.
 package fsutil
 
 import (
@@ -9,6 +18,8 @@ import (
 	"strings"
 	"testing"
 )
+
+// --- Path Confinement Tests ---
 
 func TestConfinePath(t *testing.T) {
 	base := t.TempDir()
@@ -109,6 +120,8 @@ func TestConfinePath(t *testing.T) {
 	}
 }
 
+// --- Random Naming Tests ---
+
 func TestRandomHex8(t *testing.T) {
 	a, err := RandomHex8()
 	if err != nil {
@@ -128,6 +141,8 @@ func TestRandomHex8(t *testing.T) {
 		t.Fatalf("expected distinct random values, both were %q", a)
 	}
 }
+
+// --- Atomic Write and Rollback Tests ---
 
 func TestWriteNewFileAndAtomicScoped(t *testing.T) {
 	dir := t.TempDir()

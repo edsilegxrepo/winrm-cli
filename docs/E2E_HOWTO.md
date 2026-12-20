@@ -1,6 +1,6 @@
 # End-to-End WinRM Testing Guide (Scripted)
 
-Repeatable, fully scripted setup to verify `winrm-cli` against a disposable Windows lab VM (`19 passed, 0 failed, 1 skipped` on workgroup hosts with default `BENCH_MB=16`; `20/20` with an AD domain-joined Kerberos host).
+Repeatable, fully scripted setup to verify `winrm-cli` against a disposable Windows lab VM (`20 passed, 0 failed, 1 skipped` on workgroup hosts with default `BENCH_MB=16`; `21/21` with an AD domain-joined Kerberos host). Works on Linux/WSL and natively on Windows Git Bash / Cygwin via `make e2e`.
 
 > **Lab hosts only.** Do **not** run `winrm_env_setup.ps1` on production servers: it enables Basic/CredSSP auth, sets `LocalAccountTokenFilterPolicy = 1` on workgroup hosts, and trusts a self-signed client cert in `LocalMachine\Root`.
 
@@ -8,7 +8,7 @@ Repeatable, fully scripted setup to verify `winrm-cli` against a disposable Wind
 
 ## Prerequisites
 
-- **Linux box:** Go 1.27+, `openssl`, `bash`, `python3` (optional, for strict JSON assertions), and SSH/SCP access (or VM file copy) to the Windows host.
+- **Runner host (Linux/WSL or Windows Git Bash/Cygwin):** Go 1.27+, `jq` (required for JSON config/assertions), `openssl`, `bash`, `cmp`, and SSH/SCP access (or VM file copy) to the Windows host.
 - **Windows lab VM:** Windows Server 2022/2025 or Windows 10/11 Pro/Enterprise reachable on TCP `5985` and `5986`.
 - **Use Windows PowerShell 5.1 (`powershell.exe`)**, **not** PowerShell 7 (`pwsh.exe`), to avoid `.NET 10` / `CimCmdlets` failures.
 - **Synchronized clocks** (`< 5 min` skew between Linux and Windows — required for client certificate validity and Kerberos).
@@ -31,7 +31,7 @@ WINRM_USER=winrmtest         # Lab WinRM account to create/use
 ```bash
 make build
 mkdir -p test
-./bin/winrm-cli gencert \
+../../../bin/winrm-cli gencert \
   --cn "${WINRM_USER}@${WIN_HOST}" \
   --out-cert test/client.cer \
   --out-key  test/client.pem \
@@ -107,14 +107,14 @@ HOST="$WIN_IP" \
 TLS_NAME="$WIN_HOST" \
 WINRM_USER="$WINRM_USER" \
 CREDSSP_INSECURE=1 \
-./scripts/e2e_winrm.sh
+make e2e
 ```
 
-`e2e_winrm.sh` prompts once for the `winrmtest` password (passed via `--password-env WINRM_PASSWORD`, never on argv), auto-detects `test/client.{cer,pem}`, cleans up remote/local temp files, and exits `0` only if every enabled test passes.
+`make e2e` invokes `scripts/e2e_winrm.sh`, auto-builds a temporary `winrm-cli` (or `winrm-cli.exe` on Windows) when `BIN` is unset, prompts once for the `winrmtest` password (passed via `--password-env WINRM_PASSWORD`, never on argv), fails fast if test #1 returns exit `5` (`auth`) to avoid locking out the account, auto-detects `test/client.{cer,pem}`, cleans up remote/local temp files (plus the temp binary), and exits `0` only if every enabled test passes.
 
 ### Expected result (workgroup VM, default `BENCH_MB=16`)
 ```text
-E2E Summary: 19 passed, 0 failed, 1 skipped
+E2E Summary: 20 passed, 0 failed, 1 skipped
 ```
 
 | # | Test | Covers |
@@ -138,13 +138,14 @@ E2E Summary: 19 passed, 0 failed, 1 skipped
 | 17 | `check HTTPS/cert` | Mutual TLS 1.3 diagnostic probe (ECDSA P-256) |
 | 18 | `exec HTTPS/cert` | Mutual TLS command execution (`whoami`) |
 | 19 | `exec HTTP/Kerberos --encrypt` | Optional — AD domain-joined host only |
+| 19b | `secretprotector encrypted_password, AAD & negative exit codes (5/7/8)` | Encrypts password/proxy via `encrypt-secret`, verifies `check`/`exec`, tampering/wrong key/AAD mismatch (`7`), open key (`8`), missing key (`5`), optional `secretprotector -aad` interop |
 | 20 | `transfer benchmark (16 MiB round-trip)` | Configurable `BENCH_MB=1..100` round-trip, `cmp -s`, throughput (`KiB/s`) |
 
 ### Environment variable overrides (`./scripts/e2e_winrm.sh --help`)
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `BIN` | `./bin/winrm-cli` | Path to `winrm-cli` binary |
+| `BIN` | *(auto-built temp binary)* | Optional path to `winrm-cli` binary (auto-built and deleted on exit when unset) |
 | `HOST` | `192.168.200.43` | Target IP or hostname |
 | `TLS_NAME` | `CS-MAIN-VM208` *(when `HOST` is default)* | `--tls-server-name` override |
 | `CA` | `test/winrm-ca.crt` | PEM CA/server certificate |
@@ -371,7 +372,7 @@ Get-WinEvent -LogName 'Microsoft-Windows-WinRM/Operational' -MaxEvents 20 |
 | Symptom | Root Cause | Fix |
 | :--- | :--- | :--- |
 | `Could not load file or assembly 'System.Runtime, Version=10.0.0.0'` | Ran `winrm_env_setup.ps1` in `pwsh.exe` 7+ | Run in built-in `powershell.exe` 5.1 (`#Requires -PSEdition Desktop` enforces this) |
-| `HTTP 401` on both Basic and NTLM | Wrong password, locked-out account (`Event 4625` / `0xC000006A`), or missing `LocalAccountTokenFilterPolicy` | Check `Unlock-LocalUser winrmtest`, verify password, ensure `LocalAccountTokenFilterPolicy = 1` on workgroup hosts |
+| `HTTP 401` on both Basic and NTLM (or CredSSP `0xC0000234`) | Wrong password (`0xC000006A`), locked-out account (`0xC0000234` / Event `4740`), disabled/expired account, or missing `LocalAccountTokenFilterPolicy` | Check `net user winrmtest` / `Unlock-LocalUser winrmtest`, verify password, ensure `LocalAccountTokenFilterPolicy = 1` on workgroup hosts |
 | `certificate signed by unknown authority` | `test/winrm-ca.crt` is stale after re-running `winrm_env_setup.ps1` | Re-run Step 4 to refresh `test/winrm-ca.crt` |
 | `credssp tls handshake failed: certificate is not valid for any names` | Workgroup Windows CredSSP SSP uses a separate self-signed cert with no SANs | Pass `CREDSSP_INSECURE=1` (lab only) or `SKIP_CREDSSP=1` |
 | `The certificate structure was incomplete` | Client cert subject missing `@`, or **clock skew** (`CERT_TRUST_IS_NOT_TIME_VALID`) | Use `--cn winrmtest@<HOST>` and sync clocks (`w32tm /resync /force`) |
