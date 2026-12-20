@@ -26,6 +26,8 @@ func registerCommonFlags(fs *flag.FlagSet, cfg *config.Config, authStr *string) 
 	fs.StringVar(&cfg.Username, "username", cfg.Username, "Account username")
 	fs.StringVar(&cfg.Password, "password", cfg.Password, "Account password (discouraged; prefer --password-env or --ask-pass)")
 	fs.StringVar(&cfg.PasswordEnv, "password-env", cfg.PasswordEnv, "Environment variable containing account password")
+	fs.StringVar(&cfg.MasterKeyFile, "master-key-file", cfg.MasterKeyFile, "Path to secretprotector master key file (or '-' for stdin when unused)")
+	fs.StringVar(&cfg.MasterKeyEnv, "master-key-env", cfg.MasterKeyEnv, "Environment variable containing secretprotector master key (default: SECRETPROTECTOR_MASTER_KEY)")
 	fs.BoolVar(&cfg.AskPass, "ask-pass", cfg.AskPass, "Prompt interactively for account password")
 	fs.BoolVar(&cfg.Encrypt, "encrypt", cfg.Encrypt, "Enable SOAP message encryption (ntlm or kerberos)")
 	fs.IntVar(&cfg.NTLMMinKeyBits, "ntlm-min-key-bits", cfg.NTLMMinKeyBits, "Minimum NTLM encryption key bits: 0, 40, 56, 128")
@@ -119,22 +121,41 @@ func parseWithPrecedence(name string, args []string, opts Options, requireCmd bo
 	cfg.SetFlags = make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) {
 		cfg.SetFlags[f.Name] = true
-		if f.Name == "password" {
+		switch f.Name {
+		case "password":
 			cfg.PasswordSet = true
+		case "proxy":
+			cfg.ProxySet = true
+		case "master-key-file":
+			cfg.MasterKeyFileSet = true
+		case "master-key-env":
+			cfg.MasterKeyEnvSet = true
 		}
 	})
+	if cfg.SetFlags["master-key-file"] && !cfg.SetFlags["master-key-env"] {
+		cfg.MasterKeyEnv = ""
+		cfg.MasterKeyEnvSet = false
+	}
+	if cfg.SetFlags["master-key-env"] && !cfg.SetFlags["master-key-file"] {
+		cfg.MasterKeyFile = ""
+		cfg.MasterKeyFileSet = false
+	}
 	cfg.Auth = config.AuthMode(strings.ToLower(strings.TrimSpace(authStr)))
 	return fs, cfg, false, nil
 }
 
-// validateAndResolve validates cfg, resolves passwords, and emits non-fatal warnings to stderr.
-func validateAndResolve(cfg config.Config, stderr io.Writer, printWarnings bool) (config.Config, error) {
+// validateAndResolve validates cfg, resolves passwords/encrypted secrets, and emits non-fatal warnings to stderr.
+func validateAndResolve(ctx context.Context, cfg config.Config, stderr io.Writer, printWarnings bool) (config.Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return cfg, &config.ExitError{Code: config.ExitUsage, Err: err}
 	}
-	cfg, err := cfg.ResolvePassword()
+	cfg, err := cfg.ResolveSecrets(ctx)
 	if err != nil {
-		return cfg, &config.ExitError{Code: config.ExitUsage, Err: err}
+		code, _ := transport.ClassifyError(err)
+		if code == config.ExitRuntime {
+			code = config.ExitUsage
+		}
+		return cfg, &config.ExitError{Code: code, Err: redactErr(err, cfg)}
 	}
 	if printWarnings {
 		for _, w := range cfg.Warnings() {

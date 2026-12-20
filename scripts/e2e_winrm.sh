@@ -526,6 +526,202 @@ else
   skip_test "exec HTTP/Kerberos --encrypt" "KRB_CCACHE/KRB_REALM not set"
 fi
 
+# 12b. secretprotector local secret protection (encrypted_password, encrypted_proxy, AAD, negative exit codes)
+sp_json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+
+sp_write_cfg() {
+  local dst="$1" ct="$2" kf="$3" proxy_ct="${4:-}"
+  if command -v python3 > /dev/null 2>&1; then
+    python3 -c '
+import json, sys
+cfg = {
+    "host": sys.argv[1],
+    "https": True,
+    "require_https": True,
+    "cacert": sys.argv[2],
+    "auth": "ntlm",
+    "username": sys.argv[3],
+    "encrypted_password": sys.argv[4],
+    "master_key_file": sys.argv[5],
+    "timeout": sys.argv[6],
+}
+if sys.argv[7]:
+    cfg["tls_server_name"] = sys.argv[7]
+if sys.argv[8]:
+    cfg["encrypted_proxy"] = sys.argv[8]
+with open(sys.argv[9], "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+' "$HOST" "$CA" "$WINRM_USER" "$ct" "$kf" "$TIMEOUT" "$TLS_NAME" "$proxy_ct" "$dst" || return $?
+  else
+    local host_e ca_e user_e ct_e kf_e to_e tls_line="" proxy_line=""
+    host_e="$(sp_json_escape "$HOST")"
+    ca_e="$(sp_json_escape "$CA")"
+    user_e="$(sp_json_escape "$WINRM_USER")"
+    ct_e="$(sp_json_escape "$ct")"
+    kf_e="$(sp_json_escape "$kf")"
+    to_e="$(sp_json_escape "$TIMEOUT")"
+    if [[ -n "$TLS_NAME" ]]; then
+      tls_line="\"tls_server_name\": \"$(sp_json_escape "$TLS_NAME")\","
+    fi
+    if [[ -n "$proxy_ct" ]]; then
+      proxy_line="\"encrypted_proxy\": \"$(sp_json_escape "$proxy_ct")\","
+    fi
+    cat > "$dst" << EOF
+{
+  "host": "$host_e",
+  "https": true,
+  "require_https": true,
+  "cacert": "$ca_e",
+  $tls_line
+  $proxy_line
+  "auth": "ntlm",
+  "username": "$user_e",
+  "encrypted_password": "$ct_e",
+  "master_key_file": "$kf_e",
+  "timeout": "$to_e"
+}
+EOF
+  fi
+  chmod 0600 "$dst"
+}
+
+sp_assert_fail_json() {
+  local want_rc="$1" want_code="$2" outfile="$3" leak_ct="$4"
+  shift 4
+  local got_rc=0
+  "$@" > "$outfile" 2>&1 || got_rc=$?
+  if [[ "$got_rc" -ne "$want_rc" ]]; then
+    echo "error: expected exit $want_rc, got $got_rc (output: $(cat "$outfile"))" >&2
+    return 1
+  fi
+  if command -v python3 > /dev/null 2>&1; then
+    python3 -c '
+import json, sys
+want_code, path, leak_ct, leak_pw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+with open(path, encoding="utf-8") as f:
+    raw = f.read()
+assert leak_pw == "" or leak_pw not in raw, "output leaked plaintext password"
+assert leak_ct == "" or leak_ct not in raw, "output leaked ciphertext"
+d = json.loads(raw)
+assert d.get("error_code") == want_code, d
+if want_code in ("auth", "integrity", "local_io"):
+    assert d.get("stages") and d["stages"][0].get("hint"), d
+' "$want_code" "$outfile" "$leak_ct" "$WINRM_PASSWORD" || return $?
+  else
+    grep -Fq "\"error_code\": \"$want_code\"" "$outfile" || {
+      echo "error: missing error_code=$want_code in $outfile" >&2
+      return 1
+    }
+    ! grep -Fq "$WINRM_PASSWORD" "$outfile" || {
+      echo "error: output leaked plaintext password" >&2
+      return 1
+    }
+    ! grep -Fq "$leak_ct" "$outfile" || {
+      echo "error: output leaked ciphertext" >&2
+      return 1
+    }
+  fi
+}
+
+test_secretprotector_e2e() {
+  local sp_dir="$TMPDIR_E2E/sp"
+  local key_ok="$sp_dir/master.key"
+  local key_wrong="$sp_dir/wrong.key"
+  local key_open="$sp_dir/open.key"
+  local cfg_ok="$sp_dir/winrm-enc.json"
+  local cfg_bad="$sp_dir/winrm-tampered.json"
+  local cfg_proxy="$sp_dir/winrm-proxy.json"
+  local cfg_proxy_bad="$sp_dir/winrm-proxy-bad.json"
+  local fail_out="$sp_dir/fail.json"
+  local enc_pw enc_proxy tampered_pw tampered_proxy out
+  local sp_env=(env -u WINRM_PASSWORD -u SECRETPROTECTOR_MASTER_KEY -u WINRM_MASTER_KEY_FILE -u WINRM_MASTER_KEY_ENV -u WINRM_CONFIG)
+  mkdir -p "$sp_dir"
+  chmod 0700 "$sp_dir"
+
+  openssl rand -hex 32 > "$key_ok" || return $?
+  openssl rand -hex 32 > "$key_wrong" || return $?
+  cp "$key_ok" "$key_open" || return $?
+  chmod 0400 "$key_ok" "$key_wrong"
+  chmod 0644 "$key_open"
+
+  # Encrypt via winrm-cli encrypt-secret (canonical lowercased host/user AAD)
+  enc_pw="$(printf '%s\n' "$WINRM_PASSWORD" | "${sp_env[@]}" "$BIN" encrypt-secret --master-key-file "$key_ok" --host "$HOST" --username "$WINRM_USER")" || return $?
+  [[ "$enc_pw" == v1:gcm:* ]] || {
+    echo "error: expected v1:gcm: ciphertext" >&2
+    return 1
+  }
+
+  sp_write_cfg "$cfg_ok" "$enc_pw" "$key_ok" || return $?
+
+  # Positive: check + exec authenticate with encrypted_password (without WINRM_PASSWORD in env)
+  "${sp_env[@]}" "$BIN" check --config "$cfg_ok" --json > /dev/null || return $?
+  out="$("${sp_env[@]}" "$BIN" exec --config "$cfg_ok" -- cmd /c echo sp-e2e-ok)" || return $?
+  [[ "$out" == *"sp-e2e-ok"* ]] || {
+    echo "error: unexpected exec output: $out" >&2
+    return 1
+  }
+
+  # Positive: encrypted_proxy (nil AAD) decrypts and passes URL validation before dialing unreachable port -> exit 3 (network)
+  enc_proxy="$(printf '%s\n' "http://pxuser:PxDummyPass1@127.0.0.1:1" | "${sp_env[@]}" "$BIN" encrypt-secret --master-key-file "$key_ok")" || return $?
+  sp_write_cfg "$cfg_proxy" "$enc_pw" "$key_ok" "$enc_proxy" || return $?
+  sp_assert_fail_json 3 "network" "$fail_out" "$enc_proxy" \
+    "${sp_env[@]}" "$BIN" check --config "$cfg_proxy" --json || return $?
+
+  # Negative: tampered GCM payload (password) -> exit 7 (integrity)
+  local body="${enc_pw#v1:gcm:}"
+  local ch="${body:10:1}"
+  local repl="A"
+  if [[ "$ch" == "A" ]]; then repl="B"; fi
+  tampered_pw="v1:gcm:${body:0:10}${repl}${body:11}"
+  sp_write_cfg "$cfg_bad" "$tampered_pw" "$key_ok" || return $?
+  sp_assert_fail_json 7 "integrity" "$fail_out" "$tampered_pw" \
+    "${sp_env[@]}" "$BIN" check --config "$cfg_bad" --json || return $?
+
+  # Negative: tampered encrypted_proxy -> exit 7 (integrity)
+  local pbody="${enc_proxy#v1:gcm:}"
+  local pch="${pbody:10:1}"
+  local prepl="A"
+  if [[ "$pch" == "A" ]]; then prepl="B"; fi
+  tampered_proxy="v1:gcm:${pbody:0:10}${prepl}${pbody:11}"
+  sp_write_cfg "$cfg_proxy_bad" "$enc_pw" "$key_ok" "$tampered_proxy" || return $?
+  sp_assert_fail_json 7 "integrity" "$fail_out" "$tampered_proxy" \
+    "${sp_env[@]}" "$BIN" check --config "$cfg_proxy_bad" --json || return $?
+
+  # Negative: wrong master key -> exit 7 (integrity)
+  sp_assert_fail_json 7 "integrity" "$fail_out" "$enc_pw" \
+    "${sp_env[@]}" "$BIN" check --config "$cfg_ok" --master-key-file "$key_wrong" --json || return $?
+
+  # Negative: AAD mismatch via --host override -> exit 7 (integrity)
+  sp_assert_fail_json 7 "integrity" "$fail_out" "$enc_pw" \
+    "${sp_env[@]}" "$BIN" check --config "$cfg_ok" --host "other-host.invalid" --json || return $?
+
+  # Negative: 0644 master key file -> exit 8 (local_io)
+  sp_assert_fail_json 8 "local_io" "$fail_out" "$enc_pw" \
+    "${sp_env[@]}" "$BIN" check --config "$cfg_ok" --master-key-file "$key_open" --json || return $?
+
+  # Negative: missing master key with v1:gcm: in WINRM_PASSWORD -> exit 5 (auth)
+  sp_assert_fail_json 5 "auth" "$fail_out" "$enc_pw" \
+    "${sp_env[@]}" WINRM_PASSWORD="$enc_pw" \
+    "$BIN" check --host "$HOST" --https --cacert "$CA" --auth ntlm --username "$WINRM_USER" --json || return $?
+
+  # Optional interop with standalone secretprotector CLI (-aad) when installed
+  if command -v secretprotector > /dev/null 2>&1; then
+    local host_lc user_lc sp_ct cfg_sp="$sp_dir/winrm-sp-cli.json"
+    host_lc="$(printf '%s' "$HOST" | tr '[:upper:]' '[:lower:]')"
+    user_lc="$(printf '%s' "$WINRM_USER" | tr '[:upper:]' '[:lower:]')"
+    sp_ct="$(printf '%s\n' "$WINRM_PASSWORD" | secretprotector -key-file "$key_ok" -aad "winrm-cli:${host_lc}:${user_lc}" -encrypt -)" || return $?
+    sp_write_cfg "$cfg_sp" "$sp_ct" "$key_ok" || return $?
+    "${sp_env[@]}" "$BIN" check --config "$cfg_sp" --json > /dev/null || return $?
+  fi
+  return 0
+}
+run_test "secretprotector encrypted_password, AAD & negative exit codes (5/7/8)" test_secretprotector_e2e
+
 # 13. Optional large transfer benchmark (BENCH_MB=1..100)
 if [[ "$BENCH_MB" != "0" ]]; then
   if [[ ! "$BENCH_MB" =~ ^[1-9][0-9]*$ || "$BENCH_MB" -gt 100 ]]; then

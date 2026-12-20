@@ -1,6 +1,6 @@
 {
   "name": "winrm-cli",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "release": "10",
   "channel": "xg",
   "entrypoint": "./cmd/winrm-cli",
@@ -17,7 +17,7 @@
   "install_path": "/usr/bin",
   "cgo": false,
   "history": [
-    "* Fri Dec 18 2026 MIS Center <support@criticalsys.net> - <version>-<release>",
+    "* Sat Dec 19 2026 MIS Center <support@criticalsys.net> - <version>-<release>",
     "- Packaged to new code release"
   ]
 }

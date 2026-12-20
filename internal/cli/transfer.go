@@ -45,7 +45,7 @@ func runTransfer(ctx context.Context, direction string, args []string, opts Opti
 		}
 	}
 
-	cfg, err = validateAndResolve(cfg, opts.Stderr, true)
+	cfg, err = validateAndResolve(ctx, cfg, opts.Stderr, true)
 	if err != nil {
 		return err
 	}

@@ -24,8 +24,8 @@ const bashScript = `_winrm_cli_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local subcmds="exec check script upload download gencert completion version help"
-    local common_flags="--config --host --port --https --require-https --auth --username --password --password-env --ask-pass --encrypt --ntlm-min-key-bits --credssp-min-version --realm --ccache --krb-conf --spn --client-cert --client-key --cacert --insecure --tls-server-name --tls-min-version --timeout --op-timeout --cmd-timeout --locale --envelope-size --proxy --socks5 --retries --json --debug"
+    local subcmds="exec check script upload download gencert encrypt-secret completion version help"
+    local common_flags="--config --host --port --https --require-https --auth --username --password --password-env --master-key-file --master-key-env --ask-pass --encrypt --ntlm-min-key-bits --credssp-min-version --realm --ccache --krb-conf --spn --client-cert --client-key --cacert --insecure --tls-server-name --tls-min-version --timeout --op-timeout --cmd-timeout --locale --envelope-size --proxy --socks5 --retries --json --debug"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${subcmds} --version --help" -- "${cur}") )
@@ -70,6 +70,9 @@ const bashScript = `_winrm_cli_completions() {
         gencert)
             COMPREPLY=( $(compgen -W "--key-type --curve --rsa-bits --cn --valid-for --out-cert --out-key --force" -- "${cur}") )
             ;;
+        encrypt-secret)
+            COMPREPLY=( $(compgen -W "--master-key-file --master-key-env --host --username --aad" -- "${cur}") )
+            ;;
         exec)
             COMPREPLY=( $(compgen -W "${common_flags} --powershell --ps-file --script-root --script-sha256 --shell-id" -- "${cur}") )
             ;;
@@ -101,6 +104,7 @@ _winrm_cli() {
         'upload:Upload a local file over chunked PowerShell with SHA-256 verification'
         'download:Download a remote file over chunked PowerShell with SHA-256 verification'
         'gencert:Generate a self-signed X.509 client certificate and private key'
+        'encrypt-secret:Encrypt a secret from stdin/TTY into v1:gcm format'
         'completion:Output shell completion script (bash, zsh, fish)'
         'version:Print winrm-cli version'
         'help:Show usage information'
@@ -118,6 +122,8 @@ _winrm_cli() {
         '--username[Account username]:user:'
         '--password[Plaintext password (discouraged)]:password:'
         '--password-env[Env var holding password]:env:'
+        '--master-key-file[Path to secretprotector master key file]:file:_files'
+        '--master-key-env[Env var holding secretprotector master key]:env:'
         '--ask-pass[Prompt interactively for password]'
         '--encrypt[Enable SOAP message encryption]'
         '--ntlm-min-key-bits[Minimum NTLM key bits]:bits:(0 40 56 128)'
@@ -195,6 +201,14 @@ _winrm_cli() {
                 '--out-key[Output private key path]:file:_files' \
                 '--force[Allow overwriting existing files]'
             ;;
+        encrypt-secret)
+            _arguments \
+                '--master-key-file[Path to secretprotector master key file]:file:_files' \
+                '--master-key-env[Env var holding secretprotector master key]:env:' \
+                '--host[Target hostname for canonical AAD]:host:' \
+                '--username[Target username for canonical AAD]:user:' \
+                '--aad[Explicit non-secret AAD override]:aad:'
+            ;;
     esac
 }
 
@@ -204,7 +218,7 @@ _winrm_cli "$@"
 const fishScript = `# Fish completions for winrm-cli
 complete -c winrm-cli -f
 
-set -l subcmds exec check script upload download gencert completion version help
+set -l subcmds exec check script upload download gencert encrypt-secret completion version help
 set -l net_cmds exec check script upload download
 
 complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a exec -d "Execute remote command"
@@ -213,6 +227,7 @@ complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a script -d
 complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a upload -d "Upload file via PowerShell"
 complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a download -d "Download file via PowerShell"
 complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a gencert -d "Generate client cert/key"
+complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a encrypt-secret -d "Encrypt a secret into v1:gcm format"
 complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a completion -d "Generate shell completion"
 complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a version -d "Print version"
 complete -c winrm-cli -n "not __fish_seen_subcommand_from $subcmds" -a help -d "Show help"
@@ -230,6 +245,8 @@ complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l auth -xa "ba
 complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l username -d "Account username"
 complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l password -d "Plaintext password (discouraged)"
 complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l password-env -d "Env var holding password"
+complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l master-key-file -r -d "Path to secretprotector master key file"
+complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l master-key-env -d "Env var holding secretprotector master key"
 complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l ask-pass -d "Prompt interactively for password"
 complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l encrypt -d "Enable SOAP message encryption"
 complete -c winrm-cli -n "__fish_seen_subcommand_from $net_cmds" -l ntlm-min-key-bits -xa "0 40 56 128"
@@ -275,4 +292,10 @@ complete -c winrm-cli -n "__fish_seen_subcommand_from gencert" -l valid-for -d "
 complete -c winrm-cli -n "__fish_seen_subcommand_from gencert" -l out-cert -r -d "Output certificate path"
 complete -c winrm-cli -n "__fish_seen_subcommand_from gencert" -l out-key -r -d "Output private key path"
 complete -c winrm-cli -n "__fish_seen_subcommand_from gencert" -l force -d "Allow overwriting existing files"
+
+complete -c winrm-cli -n "__fish_seen_subcommand_from encrypt-secret" -l master-key-file -r -d "Path to secretprotector master key file"
+complete -c winrm-cli -n "__fish_seen_subcommand_from encrypt-secret" -l master-key-env -d "Env var holding secretprotector master key"
+complete -c winrm-cli -n "__fish_seen_subcommand_from encrypt-secret" -l host -d "Target hostname for canonical AAD"
+complete -c winrm-cli -n "__fish_seen_subcommand_from encrypt-secret" -l username -d "Target username for canonical AAD"
+complete -c winrm-cli -n "__fish_seen_subcommand_from encrypt-secret" -l aad -d "Explicit non-secret AAD override"
 `

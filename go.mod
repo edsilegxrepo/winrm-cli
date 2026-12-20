@@ -3,6 +3,7 @@ module github.com/edsilegxrepo/winrm-cli
 go 1.27
 
 require (
+	github.com/edsilegxrepo/secretprotector v0.1.1
 	github.com/jcmturner/gokrb5/v8 v8.4.4
 	github.com/masterzen/winrm v0.0.0-20261203182748-da935e8e1142
 	golang.org/x/net v0.65.0

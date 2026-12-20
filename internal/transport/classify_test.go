@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 	"github.com/masterzen/winrm"
 )
 
@@ -35,6 +36,10 @@ func TestClassifyError(t *testing.T) {
 		{"network dns", &net.DNSError{Err: "no such host", Name: "bad.invalid"}, config.ExitNetwork, "network"},
 		{"network refused", errors.New("dial tcp: connection refused"), config.ExitNetwork, "network"},
 		{"local io", os.ErrPermission, config.ExitLocalIO, "local_io"},
+		{"secrets key auth", secrets.ErrKeyAuth, config.ExitAuth, "auth"},
+		{"secrets integrity", secrets.ErrIntegrity, config.ExitIntegrity, "integrity"},
+		{"secrets key io beats access denied substring", errors.Join(secrets.ErrKeyIO, errors.New("access denied on key file")), config.ExitLocalIO, "local_io"},
+		{"secrets key io beats integrity substring", errors.Join(secrets.ErrKeyIO, errors.New("integrity check")), config.ExitLocalIO, "local_io"},
 		{"fallback", errors.New("something unexpected"), config.ExitRuntime, "runtime"},
 	}
 

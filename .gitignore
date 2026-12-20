@@ -39,6 +39,7 @@ __pycache__/
 *.gpg
 *.secret
 secrets/
+!internal/secrets/
 key/
 keys/
 

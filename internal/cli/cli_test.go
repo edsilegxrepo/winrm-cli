@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/edsilegxrepo/winrm-cli/internal/completion"
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 	"github.com/edsilegxrepo/winrm-cli/internal/probe"
+	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 )
 
@@ -94,8 +96,10 @@ func TestGenCertSubcommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat key: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("key perm = %o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("key perm = %o, want 0600", perm)
+		}
 	}
 	if !strings.Contains(out.String(), "0600") {
 		t.Fatalf("expected 0600 mention in output, got %q", out.String())
@@ -212,7 +216,7 @@ func TestExecJSONAndCheckSubcommandAndAskPass(t *testing.T) {
 }
 
 func TestScriptDryRunCompletionAndConfigPrecedence(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.MakePrivateTempDir(t)
 	scriptPath := filepath.Join(dir, "batch.txt")
 	if err := os.WriteFile(scriptPath, []byte("# comment\n\nhostname\nwhoami\n"), 0o644); err != nil {
 		t.Fatalf("write script: %v", err)
@@ -293,7 +297,7 @@ func TestExecPSFileJSONNonZeroAndCheckTextFail(t *testing.T) {
 	port := u.Port()
 
 	// 1. exec --ps-file wraps sanitized local script via winrm.Powershell (-EncodedCommand).
-	dir := t.TempDir()
+	dir := testutil.MakePrivateTempDir(t)
 	psPath := filepath.Join(dir, "hello.ps1")
 	if err := os.WriteFile(psPath, []byte("Write-Output 'hi'\r\n"), 0o644); err != nil {
 		t.Fatalf("write ps file: %v", err)
@@ -450,11 +454,12 @@ func TestCompletionFlagParity(t *testing.T) {
 	})
 
 	subcmdFlags := map[string][]string{
-		"exec":     {"powershell", "ps-file", "script-root", "script-sha256", "shell-id"},
-		"script":   {"script-root", "script-sha256", "shell-id", "dry-run"},
-		"upload":   {"local-root", "max-transfer-mb", "force"},
-		"download": {"local-root", "max-transfer-mb", "download-concurrency", "force"},
-		"gencert":  {"key-type", "curve", "rsa-bits", "cn", "valid-for", "out-cert", "out-key", "force"},
+		"exec":           {"powershell", "ps-file", "script-root", "script-sha256", "shell-id"},
+		"script":         {"script-root", "script-sha256", "shell-id", "dry-run"},
+		"upload":         {"local-root", "max-transfer-mb", "force"},
+		"download":       {"local-root", "max-transfer-mb", "download-concurrency", "force"},
+		"encrypt-secret": {"master-key-file", "master-key-env", "host", "username", "aad"},
+		"gencert":        {"key-type", "curve", "rsa-bits", "cn", "valid-for", "out-cert", "out-key", "force"},
 	}
 
 	// Map each subcommand to the case/condition snippet in bash, zsh, and fish scripts.

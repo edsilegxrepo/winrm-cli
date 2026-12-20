@@ -198,6 +198,7 @@ sequenceDiagram
 
 | Module | Type | Role |
 | :--- | :--- | :--- |
+| `github.com/edsilegxrepo/secretprotector` | Direct | Local secret encryption/decryption (`v1:gcm:` AES-256-GCM + AAD) and handle-based OS key-file security (`pkg/libsecsecrets` `v0.1.1`). |
 | `github.com/masterzen/winrm` | Direct | Core WS-Man/WinRS SOAP client, transports (Basic, NTLM, encrypted NTLM, Kerberos, CredSSP, client cert), `Powershell()` encoder. |
 | `github.com/jcmturner/gokrb5/v8` | Direct | Kerberos `krb5.conf` and credential cache parsing/expiry diagnostics in `internal/probe`. |
 | `golang.org/x/net` | Direct | `proxy.SOCKS5` dialer in `internal/transport`. |
@@ -210,9 +211,9 @@ sequenceDiagram
 | Artifact | Purpose |
 | :--- | :--- |
 | `Makefile` + `../../private/devops/build_tasks/build_go.sh` | DRY build/lint/test/package/clean orchestrator consuming `build.json`; outputs static binaries outside the repo (`$BIN_DIR`). |
-| `build.json` | Single source of truth for package name, version (`2.0.0`), entrypoint (`./cmd/winrm-cli`), `version_pkg`, `cgo: false`, metadata. |
-| `scripts/test.sh` | Portable CI gate: Linux+Windows `go vet`, `-race` tests, `>=80.0%` coverage enforcement, optional linters (`golangci-lint`, `staticcheck`, `gosec`, `nilness`, `shellcheck`), optional E2E. |
-| `scripts/e2e_winrm.sh` | 20-scenario live Windows smoke, auth, transfer, policy, and stress benchmark runner (`bash`, `openssl`, `cmp`, optional `python3`). |
+| `build.json` | Single source of truth for package name, version (`2.1.0`), entrypoint (`./cmd/winrm-cli`), `version_pkg`, `cgo: false`, metadata. |
+| `scripts/runtests.sh` | Portable CI gate: Linux+Windows `go vet`, `-race` tests, `>=80.0%` coverage enforcement, optional linters (`golangci-lint`, `staticcheck`, `gosec`, `nilness`, `shellcheck`), optional E2E. |
+| `scripts/e2e_winrm.sh` | 21-scenario live Windows smoke, auth, secrets, transfer, policy, and stress benchmark runner (`bash`, `openssl`, `cmp`, optional `python3`). |
 | `scripts/winrm_env_setup.ps1` | Disposable lab VM provisioning script (requires Windows PowerShell 5.1 `powershell.exe`, **not** `pwsh.exe`). |
 | Runtime OS dependencies | **None** for static Linux/Windows binaries (`CGO_ENABLED=0`); Kerberos mode additionally requires `krb5.conf` and a TGT cache (`kinit`) or domain credentials. |
 
@@ -239,10 +240,12 @@ flowchart TD
     subgraph Core["Core Packages"]
         PkgTransport["internal/transport"]
         PkgConfig["internal/config"]
+        PkgSecrets["internal/secrets"]
         PkgFSUtil["internal/fsutil"]
     end
 
     subgraph External["External Modules"]
+        ModSec["secretprotector/libsecsecrets"]
         ModWinRM["masterzen/winrm"]
         ModKrb["gokrb5/v8"]
         ModXTerm["golang.org/x/term"]
@@ -261,11 +264,13 @@ flowchart TD
     PkgCLI --> PkgTransport
     PkgCLI --> PkgCertGen
     PkgCLI --> PkgComp
+    PkgCLI --> PkgSecrets
     PkgCLI --> ModWinRM
     PkgCLI --> ModXTerm
 
     PkgProbe --> PkgConfig
     PkgProbe --> PkgTransport
+    PkgProbe --> PkgSecrets
     PkgProbe --> ModKrb
 
     PkgScript --> PkgTransport
@@ -277,15 +282,18 @@ flowchart TD
     PkgTransfer --> ModWinRM
 
     PkgTransport --> PkgConfig
+    PkgTransport --> PkgSecrets
     PkgTransport --> ModWinRM
     PkgTransport --> ModXNet
 
     PkgCertGen --> PkgFSUtil
     PkgConfig --> PkgFSUtil
+    PkgConfig --> PkgSecrets
+    PkgSecrets --> ModSec
     PkgFSUtil --> ModXSys
 ```
 
-*(Note: Dependency graph is strictly acyclic (DAG). `internal/fsutil` and `internal/completion` have zero internal package dependencies.)*
+*(Note: Dependency graph is strictly acyclic (DAG). `internal/fsutil`, `internal/secrets`, and `internal/completion` have zero internal package dependencies.)*
 
 ---
 
@@ -296,7 +304,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     subgraph Input["Layer 1: Local Input & Credential Hygiene"]
-        Creds["No plaintext JSON passwords; WINRM_PASSWORD / env / prompt; clear(pw) & RedactSecrets"]
+        Creds["No plaintext JSON passwords; secretprotector v1:gcm: (+AAD) / env / prompt; ZeroBuffer & RedactSecrets"]
         CfgGuard["--config: non-symlink; Unix 0600 / Win NTFS DACL; DisallowUnknownFields"]
         Root["os.Root confinement (--script-root / --local-root); reject .., symlinks, hardlinks"]
         Sanitize["Strict UTF-8, strip BOM, CRLF->LF, reject controls/bidi; Base64 psUTF8Literal"]
@@ -328,10 +336,15 @@ flowchart TD
 
 | Layer | Control | Implementation |
 | :--- | :--- | :--- |
-| **Credentials & secrets** | Rejects plaintext `"password"` in JSON config; warns on argv secrets; zeroizes interactive password slices (`clear(pw)`); redacts raw & URL-encoded proxy/password secrets in error messages (`transport.RedactSecrets`); rejects conflicting password sources (`WINRM_PASSWORD` vs `--password`/`--password-env`/`--ask-pass`/`--ccache`). | `internal/config/file.go`, `internal/config/config.go`, `cmd/winrm-cli/main.go`, `internal/transport/classify.go` |
+| **Credentials & secrets** | Rejects plaintext `"password"` in JSON config; supports AES-256-GCM `v1:gcm:` via `secretprotector v0.1.1` (`encrypted_password` with canonical lowercased `winrm-cli:<host>:<user>` AAD, `encrypted_proxy` with `nil` AAD, and auto-decrypted `WINRM_PASSWORD`/`--password-env`); delegates OS key-file checks (Unix UID + `0400`/`0600`; Windows handle final path, Owner SID, strict NTFS DACL) to `libsecsecrets.ResolveKey`; warns on argv secrets; zeroizes byte buffers (`ZeroBuffer` / `clear(pw)`); redacts raw & URL-encoded proxy/password secrets in error messages (`transport.RedactSecrets`, `u.Redacted()`); rejects conflicting password sources. | `internal/secrets/secrets.go`, `internal/config/file.go`, `internal/config/config.go`, `internal/cli/encrypt_secret.go`, `cmd/winrm-cli/main.go`, `internal/transport/classify.go` |
 | **Filesystem & TOCTOU** | Confines `--ps-file`, `script`, `upload`, `download`, and `gencert` paths via Go `os.Root`; rejects `..` traversal, symlinks, hardlink aliases, directories, and group/world-writable scripts (`mode & 0o022 != 0` on Unix; `Everyone`/`BUILTIN\Users`/`Authenticated Users` write ACEs on Windows). Downloads and keys are written atomically with `0600` (Unix) or protected owner-only NTFS DACL (Windows). | `internal/fsutil/path.go`, `internal/fsutil/perm_unix.go`, `internal/fsutil/perm_windows.go` |
 | **Injection & content safety** | Batch and `--ps-file` scripts enforce size/line/count caps (`1 MiB` / `500` cmds / `8 KiB` per line; `512 KiB` for `--ps-file`), strict UTF-8, and reject NUL, bare CR, ASCII controls, Unicode bidi overrides, and zero-width runes. Remote file paths are Base64-encoded (`psUTF8Literal`) and never interpolated raw into PowerShell. | `internal/script/loader.go`, `internal/script/batch.go`, `internal/transfer/transfer.go` |
 | **Authentication methods** | **Basic** (pair with `--https`), **NTLM** (supports SOAP `--encrypt` + `--ntlm-min-key-bits 128`), **Kerberos** (`KRB5CCNAME` `FILE:` stripped, SPN, realm, `--krb-conf`, `--encrypt` eliminates `AllowUnencrypted=true`), **CredSSP** (always TLS-tunneled, defaults `--credssp-min-version 5` to block CVE-2018-0886 downgrade, stdin disabled), **Cert** (mutual TLS, requires `--https`). | `internal/transport/transport.go`, `internal/config/config.go` |
 | **Access control (RBAC)** | Authorization is enforced server-side by Windows WinRM/WS-Man: authenticated callers must belong to **Administrators** (`S-1-5-32-544`) or **Remote Management Users** (or hold explicit `winrm` SDDL permissions) on the target host. Certificate auth maps client X.509 UPN (`user@host`) via `WSMan:\localhost\ClientCertificate`. Client enforces optional `--require-https` pipeline policy. | Target host WinRM / Windows Security; `internal/certgen`, `internal/config` |
 | **Integrity verification** | Constant-time `crypto/subtle.ConstantTimeCompare` for `--script-sha256` pins and end-to-end upload/download SHA-256 verification; failures map to exit code `7` (`integrity`). | `internal/script/loader.go`, `internal/transfer/parallel.go`, `internal/transfer/transfer.go` |
 | **Key generation** | `gencert` defaults to ECDSA P-256 (also supports P-384/P-521 and RSA `2048`/`4096`), refuses weak keys (`RSA-512`/`1024`), sets `ExtKeyUsageClientAuth`, backdates `NotBefore` ~5 min, refuses overwriting symlinks/directories/same-file hardlinks, and cleans up on pre-flight failure. | `internal/certgen/certgen.go` |
+
+### Secret Handling & Windows Notes
+- **No raw `--master-key` flag & deterministic precedence:** `winrm-cli` intentionally omits a raw master-key CLI argument. Master-key resolution follows `--master-key-file` > `--master-key-env` > config `master_key_file` > config `master_key_env` > ambient `SECRETPROTECTOR_MASTER_KEY`.
+- **Memory boundary:** `ZeroBuffer` overwrites `masterKey` and decrypted `[]byte` slices on return; because `masterzen/winrm.NewClientWithParameters` accepts `password string`, one Go heap string copy persists for the command's lifetime.
+- **Windows private-file hardening & test isolation:** `RestrictPrivateFile` reopens a `READ_CONTROL|WRITE_DAC` handle via `kernel32.dll` `ReOpenFile` directly from `f.Fd()` for TOCTOU-safe protected NTFS DACL enforcement (`internal/fsutil/perm_windows.go`). `internal/testutil` is compiler-isolated to `*_test.go` builds only.

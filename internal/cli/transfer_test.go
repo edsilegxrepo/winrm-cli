@@ -21,6 +21,7 @@ import (
 
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
 	"github.com/edsilegxrepo/winrm-cli/internal/script"
+	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 	"github.com/edsilegxrepo/winrm-cli/internal/transfer"
 )
 
@@ -185,7 +186,7 @@ func TestRunTransferSubcommands(t *testing.T) {
 }
 
 func TestRunScriptJSONAndExitCodes(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.MakePrivateTempDir(t)
 	batchPath := filepath.Join(dir, "batch.txt")
 	if err := os.WriteFile(batchPath, []byte("hostname\n"), 0o600); err != nil {
 		t.Fatalf("write batch.txt: %v", err)

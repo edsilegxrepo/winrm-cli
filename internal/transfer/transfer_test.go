@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,8 +390,11 @@ func TestStreamingDownloadVerifiedAndGuards(t *testing.T) {
 		t.Fatalf("downloaded binary mismatch: %x (%v)", gotBytes, err)
 	}
 	dlInfo, err := os.Stat(filepath.Join(dir, "dl.bin"))
-	if err != nil || dlInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("downloaded file perm = %v (%v), want 0600", dlInfo, err)
+	if err != nil {
+		t.Fatalf("stat downloaded file: %v", err)
+	}
+	if runtime.GOOS != "windows" && dlInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("downloaded file perm = %v, want 0600", dlInfo.Mode().Perm())
 	}
 
 	// Overwrite without --force refused.

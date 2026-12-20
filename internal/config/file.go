@@ -27,6 +27,9 @@ type FileConfig struct {
 	Auth              *string `json:"auth"`
 	Username          *string `json:"username"`
 	PasswordEnv       *string `json:"password_env"`
+	EncryptedPassword *string `json:"encrypted_password"`
+	MasterKeyFile     *string `json:"master_key_file"`
+	MasterKeyEnv      *string `json:"master_key_env"`
 	Encrypt           *bool   `json:"encrypt"`
 	NTLMMinKeyBits    *int    `json:"ntlm_min_key_bits"`
 	CredSSPMinVersion *int    `json:"credssp_min_version"`
@@ -46,6 +49,7 @@ type FileConfig struct {
 	Locale            *string `json:"locale"`
 	EnvelopeSize      *int    `json:"envelope_size"`
 	Proxy             *string `json:"proxy"`
+	EncryptedProxy    *string `json:"encrypted_proxy"`
 	SOCKS5            *string `json:"socks5"`
 	Retries           *int    `json:"retries"`
 }
@@ -120,6 +124,9 @@ func LoadFile(path string) (FileConfig, error) {
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return FileConfig{}, fmt.Errorf("parse config %q: unexpected trailing content", path)
 	}
+	if fc.Proxy != nil && fc.EncryptedProxy != nil {
+		return FileConfig{}, fmt.Errorf("parse config %q: proxy and encrypted_proxy cannot both be set in the same config file", path)
+	}
 	return fc, nil
 }
 
@@ -140,6 +147,12 @@ func (c *Config) ApplyFile(fc FileConfig) error {
 	}
 	applyPtr(fc.Username, &c.Username)
 	applyPtr(fc.PasswordEnv, &c.PasswordEnv)
+	applyPtr(fc.EncryptedPassword, &c.EncryptedPassword)
+	applyPtr(fc.MasterKeyFile, &c.MasterKeyFile)
+	if fc.MasterKeyEnv != nil && strings.TrimSpace(*fc.MasterKeyEnv) != "" {
+		c.MasterKeyEnv = strings.TrimSpace(*fc.MasterKeyEnv)
+		c.MasterKeyEnvSet = true
+	}
 	applyPtr(fc.Encrypt, &c.Encrypt)
 	applyPtr(fc.NTLMMinKeyBits, &c.NTLMMinKeyBits)
 	applyPtr(fc.CredSSPMinVersion, &c.CredSSPMinVersion)
@@ -171,6 +184,7 @@ func (c *Config) ApplyFile(fc FileConfig) error {
 	applyPtr(fc.Locale, &c.Locale)
 	applyPtr(fc.EnvelopeSize, &c.EnvelopeSize)
 	applyPtr(fc.Proxy, &c.Proxy)
+	applyPtr(fc.EncryptedProxy, &c.EncryptedProxy)
 	applyPtr(fc.SOCKS5, &c.SOCKS5)
 	applyPtr(fc.Retries, &c.Retries)
 	return nil
@@ -232,10 +246,26 @@ func (c *Config) ApplyEnv() error {
 	if v, ok := c.lookupEnv("WINRM_PASSWORD"); ok && v != "" {
 		if c.PasswordEnv != "" && strings.TrimSpace(c.PasswordEnv) != "WINRM_PASSWORD" {
 			errs = append(errs, errors.New("WINRM_PASSWORD conflicts with password_env from config file"))
+		} else if c.EncryptedPassword != "" {
+			errs = append(errs, errors.New("WINRM_PASSWORD conflicts with encrypted_password from config file"))
 		} else {
 			c.Password = v
 			c.EnvPasswordSet = true
 		}
+	}
+	envKeyFile, hasEnvKeyFile := get("WINRM_MASTER_KEY_FILE")
+	envKeyEnv, hasEnvKeyEnv := get("WINRM_MASTER_KEY_ENV")
+	if hasEnvKeyFile {
+		c.MasterKeyFile = envKeyFile
+		c.MasterKeyFileSet = true
+		if !hasEnvKeyEnv {
+			c.MasterKeyEnv = ""
+			c.MasterKeyEnvSet = false
+		}
+	}
+	if hasEnvKeyEnv {
+		c.MasterKeyEnv = envKeyEnv
+		c.MasterKeyEnvSet = true
 	}
 	setBool("WINRM_ENCRYPT", &c.Encrypt)
 	setInt("WINRM_NTLM_MIN_KEY_BITS", &c.NTLMMinKeyBits)
@@ -255,7 +285,10 @@ func (c *Config) ApplyEnv() error {
 	setDur("WINRM_CMD_TIMEOUT", &c.CmdTimeout)
 	setStr("WINRM_LOCALE", &c.Locale)
 	setInt("WINRM_ENVELOPE_SIZE", &c.EnvelopeSize)
-	setStr("WINRM_PROXY", &c.Proxy)
+	if v, ok := get("WINRM_PROXY"); ok {
+		c.Proxy = v
+		c.EnvProxySet = true
+	}
 	setStr("WINRM_SOCKS5", &c.SOCKS5)
 	setInt("WINRM_RETRIES", &c.Retries)
 	return errors.Join(errs...)

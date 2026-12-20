@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 	"github.com/edsilegxrepo/winrm-cli/internal/transport"
 	krbconfig "github.com/jcmturner/gokrb5/v8/config"
 	"github.com/jcmturner/gokrb5/v8/credentials"
@@ -60,6 +61,19 @@ func (r Report) ExitCode() int {
 			continue
 		}
 		switch st.Name {
+		case "secrets":
+			switch r.ErrorCode {
+			case config.ErrorCodeLabel(config.ExitAuth):
+				return config.ExitAuth
+			case config.ErrorCodeLabel(config.ExitIntegrity):
+				return config.ExitIntegrity
+			case config.ErrorCodeLabel(config.ExitLocalIO):
+				return config.ExitLocalIO
+			case config.ErrorCodeLabel(config.ExitTimeout):
+				return config.ExitTimeout
+			default:
+				return config.ExitRuntime
+			}
 		case "dns", "tcp":
 			return config.ExitNetwork
 		case "tls":
@@ -72,6 +86,66 @@ func (r Report) ExitCode() int {
 		}
 	}
 	return config.ExitRuntime
+}
+
+// IsSecretError reports whether err is a preflight secret resolution or context error
+// that should emit a structured secrets failure report during check.
+func IsSecretError(err error) bool {
+	return errors.Is(err, secrets.ErrKeyAuth) ||
+		errors.Is(err, secrets.ErrKeyIO) ||
+		errors.Is(err, secrets.ErrIntegrity) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// SecretHint returns an actionable, non-leaking remediation hint for secret resolution errors.
+func SecretHint(err error) string {
+	switch {
+	case errors.Is(err, secrets.ErrKeyAuth):
+		return "check SECRETPROTECTOR_MASTER_KEY, --master-key-env, or --master-key-file (expected 64-char hex or 32-byte raw key)"
+	case errors.Is(err, secrets.ErrKeyIO) && errors.Is(err, os.ErrNotExist):
+		return "verify the --master-key-file path exists and is readable"
+	case errors.Is(err, secrets.ErrKeyIO):
+		return "ensure --master-key-file exists outside shared/temp folders with chmod 0400 (Unix) or owner-only NTFS DACL (Windows)"
+	case errors.Is(err, secrets.ErrIntegrity):
+		return "verify ciphertext starts with v1:gcm:, master key matches, and --host/--username match the AAD used during encryption"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "retry or increase --cmd-timeout"
+	default:
+		return ""
+	}
+}
+
+// SecretFailureReport builds a structured preflight Report when secret resolution fails
+// before DNS/TCP/TLS probing begins, ensuring zero secret leakage in text or JSON output.
+func SecretFailureReport(cfg config.Config, err error) Report {
+	_, label := transport.ClassifyError(err)
+	skipDetails := map[string]string{"reason": "skipped due to secret resolution failure"}
+	stages := []Stage{
+		{
+			Name:   "secrets",
+			Status: "fail",
+			Error:  transport.RedactSecrets(err.Error(), cfg.Password, cfg.Proxy),
+			Hint:   SecretHint(err),
+		},
+		{Name: "dns", Status: "skip", Details: skipDetails},
+		{Name: "tcp", Status: "skip", Details: skipDetails},
+	}
+	if cfg.HTTPS {
+		stages = append(stages, Stage{Name: "tls", Status: "skip", Details: skipDetails})
+	}
+	stages = append(stages, Stage{Name: "auth_shell", Status: "skip", Details: skipDetails})
+
+	return Report{
+		Host:      cfg.Host,
+		Port:      cfg.EffectivePort(),
+		HTTPS:     cfg.HTTPS,
+		Auth:      string(cfg.Auth),
+		OK:        false,
+		ErrorCode: label,
+		Stages:    stages,
+		Warnings:  cfg.Warnings(),
+	}
 }
 
 // Run executes the read-only 4-stage diagnostic probe: DNS, TCP, TLS (if HTTPS),
@@ -299,8 +373,11 @@ func (b *bufferedConn) Read(p []byte) (int, error) {
 
 func dialViaHTTPProxy(ctx context.Context, cfg config.Config, target string, timeout time.Duration) (net.Conn, error) {
 	proxyURL, err := url.Parse(cfg.Proxy)
-	if err != nil || (proxyURL.Scheme != "http" && proxyURL.Scheme != "https") || proxyURL.Host == "" {
-		return nil, fmt.Errorf("invalid proxy URL %q", cfg.Proxy)
+	if err != nil {
+		return nil, errors.New("invalid proxy URL")
+	}
+	if (proxyURL.Scheme != "http" && proxyURL.Scheme != "https") || proxyURL.Host == "" {
+		return nil, fmt.Errorf("invalid proxy URL %q", proxyURL.Redacted())
 	}
 
 	dialer := &net.Dialer{Timeout: timeout}

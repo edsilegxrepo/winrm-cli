@@ -17,6 +17,30 @@ upstream `masterzen/winrm-cli` are summarized under `v2.0.0` below.
 
 ---
 
+## v2.1.0 - 2026-12-19
+
+### Added
+- **Local Secret Protection via `secretprotector v0.1.1` (`internal/secrets`)**:
+  - Added direct dependency `github.com/edsilegxrepo/secretprotector v0.1.1` (reuses existing `golang.org/x/sys v0.51.0`; zero new third-party modules).
+  - Added JSON config fields `encrypted_password` (bound to canonical lowercased `winrm-cli:<host>:<user>` AAD), `encrypted_proxy` (`nil` AAD; overridden cleanly across layers by `--proxy` / `WINRM_PROXY`, rejected if both appear in the same JSON file), `master_key_file`, and `master_key_env`, plus `WINRM_MASTER_KEY_FILE` and `WINRM_MASTER_KEY_ENV`.
+  - Auto-decrypts `v1:gcm:` values in `WINRM_PASSWORD` and `--password-env` (`nil` AAD); fails fast with exit `5` (`auth`) if no master key resolves (never sends literal ciphertext over WinRM).
+  - Added `--master-key-file` and `--master-key-env` flags (no raw `--master-key` flag) and deterministic master-key precedence (`--master-key-file` > `--master-key-env` > config file > ambient `SECRETPROTECTOR_MASTER_KEY`).
+  - Added `winrm-cli encrypt-secret` subcommand (stdin or hidden TTY prompt only, requires `--host` + `--username` together, `--aad` override mutually exclusive, rejects empty secrets and `--master-key-file -` stdin collision) and full bash/zsh/fish completions.
+  - Added structured `secrets` preflight stage and actionable hints in `winrm-cli check` (text & `--json`) via `probe.SecretFailureReport`, `probe.SecretHint`, and `probe.IsSecretError`, honoring `--cmd-timeout` before secret resolution.
+  - Mapped secret sentinels **before** substring matching in `transport.ClassifyError` (`ErrKeyAuth` → `5`, `ErrIntegrity` → `7`, `ErrKeyIO` → `8`).
+  - Extended `scripts/e2e_winrm.sh` with `secretprotector` positive, AAD-mismatch, tampering, permission, and missing-key scenarios (plus optional standalone `secretprotector -aad` interop).
+
+### Changed
+- Renamed `scripts/test.sh` to `scripts/runtests.sh` and hardened it for Linux/WSL and native Windows Git Bash (`CALLER_PWD` resolution for `BIN=`, `cygpath -m` + `.exe` support, `has_c_compiler` check before `-race`, `MIN_COVERAGE` validation, `INT`/`TERM` exit traps, and temp `go build` for `RUN_E2E=1` when `BIN` is unset).
+- Added compiler-isolated `internal/testutil` helpers (`MakePrivateTempDir`, `MakePrivateTempDirInWD`, `RestrictDirOwnerOnly`, `GrantUsersReadACE`, `GrantUsersWriteACE`, `MakeDirJunction`, `IsSymlinkPrivError`) and updated tests so **all 10 `internal/*` packages pass `-race` natively on both Windows (`80.0%`) and Linux/WSL (`82.8%`)**.
+
+### Fixed
+- **Windows `RestrictPrivateFile` (`internal/fsutil/perm_windows.go`)**: Fixed `Access is denied` failures in `gencert`, `download`, `WriteNewFile`, `WriteAtomicScoped`, and `StreamAtomicScoped` on Windows by reopening a `READ_CONTROL|WRITE_DAC` handle via `kernel32.dll` `ReOpenFile` directly from `f.Fd()` (100% handle-based, zero TOCTOU); replaced deprecated `GetCurrentProcessToken()` with `OpenProcessToken`, cached well-known SIDs via `sync.Once`, and added `#nosec G103` (clearing the pre-existing `gosec` warning).
+- Redacted raw proxy URLs on `url.Parse` failures in `internal/config`, `internal/probe`, and `internal/transport` (preventing credential leaks on malformed `--proxy` values).
+- Un-ignored `internal/secrets/` in `.gitignore` (`!internal/secrets/`) while keeping all other `secrets/` directories ignored.
+
+---
+
 ## v2.0.0 - 2026-12-18
 
 Major Go 1.27 modernization, breaking subcommand CLI redesign, security hardening,

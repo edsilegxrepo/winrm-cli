@@ -21,12 +21,12 @@ func TestGenerateAllShells(t *testing.T) {
 		if !strings.Contains(out, tc.want) {
 			t.Fatalf("Generate(%q) missing %q", tc.shell, tc.want)
 		}
-		for _, sub := range []string{"exec", "check", "script", "upload", "download", "gencert", "completion"} {
+		for _, sub := range []string{"exec", "check", "script", "upload", "download", "gencert", "encrypt-secret", "completion"} {
 			if !strings.Contains(out, sub) {
 				t.Fatalf("Generate(%q) missing subcommand %q", tc.shell, sub)
 			}
 		}
-		for _, flag := range []string{"credssp-min-version", "ntlm-min-key-bits", "krb-conf", "socks5", "proxy", "retries", "local-root", "max-transfer-mb", "script-sha256"} {
+		for _, flag := range []string{"credssp-min-version", "ntlm-min-key-bits", "krb-conf", "socks5", "proxy", "retries", "local-root", "max-transfer-mb", "script-sha256", "master-key-file", "master-key-env"} {
 			if !strings.Contains(out, flag) {
 				t.Fatalf("Generate(%q) missing flag %q", tc.shell, flag)
 			}

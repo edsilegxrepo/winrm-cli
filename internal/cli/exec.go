@@ -49,7 +49,8 @@ func runExec(ctx context.Context, args []string, opts Options) error {
 		cfg.Args = pos[1:]
 	}
 
-	cfg, err = validateAndResolve(cfg, opts.Stderr, true)
+	cfg.StdinConsumed = opts.Stdin != nil && !opts.StdinIsTTY
+	cfg, err = validateAndResolve(ctx, cfg, opts.Stderr, true)
 	if err != nil {
 		return err
 	}
@@ -133,26 +134,44 @@ func runCheck(ctx context.Context, args []string, opts Options) error {
 		}
 	}
 
-	cfg, err = validateAndResolve(cfg, opts.Stderr, false)
-	if err != nil {
-		return err
+	if err := cfg.Validate(); err != nil {
+		return &config.ExitError{Code: config.ExitUsage, Err: err}
 	}
+	if cfg.CmdTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.CmdTimeout)
+		defer cancel()
+	}
+
+	resolvedCfg, err := cfg.ResolveSecrets(ctx)
+	if err != nil {
+		if probe.IsSecretError(err) {
+			report := probe.SecretFailureReport(resolvedCfg, err)
+			if emitErr := emitProbeReport(opts, cfg.JSON, report); emitErr != nil {
+				return &config.ExitError{Code: config.ExitLocalIO, Err: emitErr}
+			}
+			return &config.ExitError{Code: report.ExitCode()}
+		}
+		return &config.ExitError{Code: config.ExitUsage, Err: redactErr(err, resolvedCfg)}
+	}
+	cfg = resolvedCfg
 
 	logger := newDebugLogger(cfg.Debug, opts.Stderr)
 	report := probe.Run(ctx, cfg, logger)
 
-	if cfg.JSON {
-		if err := writeJSON(opts.Stdout, report); err != nil {
-			return &config.ExitError{Code: config.ExitLocalIO, Err: err}
-		}
-	} else {
-		if err := probe.FormatText(opts.Stdout, report); err != nil {
-			return &config.ExitError{Code: config.ExitLocalIO, Err: err}
-		}
+	if emitErr := emitProbeReport(opts, cfg.JSON, report); emitErr != nil {
+		return &config.ExitError{Code: config.ExitLocalIO, Err: emitErr}
 	}
 
 	if !report.OK {
 		return &config.ExitError{Code: report.ExitCode()}
 	}
 	return nil
+}
+
+func emitProbeReport(opts Options, asJSON bool, report probe.Report) error {
+	if asJSON {
+		return writeJSON(opts.Stdout, report)
+	}
+	return probe.FormatText(opts.Stdout, report)
 }

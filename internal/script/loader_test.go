@@ -5,12 +5,15 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
 
 func TestLoadFileHappyPathBOMCRLFAndSHA256(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.MakePrivateTempDir(t)
 	path := filepath.Join(dir, "ok.ps1")
 	raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte("Get-Date\r\nWrite-Output 'hi'\t# ok\r\n")...)
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
@@ -36,29 +39,38 @@ func TestLoadFileHappyPathBOMCRLFAndSHA256(t *testing.T) {
 }
 
 func TestLoadFileAbsolutePathThroughSymlinkedRoot(t *testing.T) {
-	realRoot := t.TempDir()
+	realRoot := testutil.MakePrivateTempDir(t)
 	scriptPath := filepath.Join(realRoot, "hello.ps1")
 	if err := os.WriteFile(scriptPath, []byte("Write-Output 'ok'\n"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
-	linkParent := t.TempDir()
+	linkParent := testutil.MakePrivateTempDir(t)
 	symRoot := filepath.Join(linkParent, "root-link")
 	if err := os.Symlink(realRoot, symRoot); err != nil {
-		t.Fatalf("symlink root: %v", err)
+		if runtime.GOOS == "windows" && testutil.IsSymlinkPrivError(err) {
+			// Fall back to an unprivileged NTFS directory junction on Windows.
+			testutil.MakeDirJunction(t, realRoot, symRoot)
+		} else {
+			t.Fatalf("symlink root: %v", err)
+		}
 	}
 
 	loaded, err := LoadPSFile(filepath.Join(symRoot, "hello.ps1"), LoadOptions{RootDir: symRoot})
 	if err != nil {
-		t.Fatalf("expected absolute path via symlinked root to succeed, got: %v", err)
+		t.Fatalf("expected absolute path via symlinked/junction root to succeed, got: %v", err)
 	}
 	if loaded.Content != "Write-Output 'ok'\n" {
 		t.Fatalf("unexpected content: %q", loaded.Content)
 	}
 
-	// Symlinked leaf script inside the symlinked root must still be rejected.
+	// Symlinked leaf script inside the symlinked/junction root must still be rejected.
 	leafLink := filepath.Join(realRoot, "leaf-link.ps1")
 	if err := os.Symlink(scriptPath, leafLink); err != nil {
+		if runtime.GOOS == "windows" && testutil.IsSymlinkPrivError(err) {
+			t.Logf("skipping leaf file symlink assertion on unprivileged Windows: %v", err)
+			return
+		}
 		t.Fatalf("symlink leaf: %v", err)
 	}
 	if _, err := LoadPSFile(filepath.Join(symRoot, "leaf-link.ps1"), LoadOptions{RootDir: symRoot}); err == nil {
@@ -67,24 +79,32 @@ func TestLoadFileAbsolutePathThroughSymlinkedRoot(t *testing.T) {
 }
 
 func TestLoadFileSecurityRejections(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
+	root := testutil.MakePrivateTempDir(t)
+	outside := testutil.MakePrivateTempDir(t)
 
 	outsideFile := filepath.Join(outside, "evil.ps1")
 	if err := os.WriteFile(outsideFile, []byte("whoami\n"), 0o644); err != nil {
 		t.Fatalf("write outside: %v", err)
 	}
 
+	hasFileSymlink := true
 	linkPath := filepath.Join(root, "link.ps1")
 	if err := os.Symlink(outsideFile, linkPath); err != nil {
-		t.Fatalf("symlink: %v", err)
+		if runtime.GOOS == "windows" && testutil.IsSymlinkPrivError(err) {
+			hasFileSymlink = false
+			t.Logf("skipping file symlink rejection on unprivileged Windows: %v", err)
+		} else {
+			t.Fatalf("symlink: %v", err)
+		}
 	}
 
 	writablePath := filepath.Join(root, "writable.ps1")
 	if err := os.WriteFile(writablePath, []byte("whoami\n"), 0o666); err != nil {
 		t.Fatalf("write writable: %v", err)
 	}
-	if err := os.Chmod(writablePath, 0o664); err != nil {
+	if runtime.GOOS == "windows" {
+		testutil.GrantUsersWriteACE(t, writablePath)
+	} else if err := os.Chmod(writablePath, 0o664); err != nil {
 		t.Fatalf("chmod: %v", err)
 	}
 
@@ -103,6 +123,10 @@ func TestLoadFileSecurityRejections(t *testing.T) {
 		t.Fatalf("write pin: %v", err)
 	}
 
+	writableWant := "group/world-writable"
+	if runtime.GOOS == "windows" {
+		writableWant = "NTFS ACL"
+	}
 	tests := []struct {
 		name string
 		path string
@@ -122,12 +146,6 @@ func TestLoadFileSecurityRejections(t *testing.T) {
 			want: "escapes allowed root",
 		},
 		{
-			name: "symlink escape",
-			path: "link.ps1",
-			opts: LoadOptions{RootDir: root},
-			want: "symlink",
-		},
-		{
 			name: "directory rejected",
 			path: "dir",
 			opts: LoadOptions{RootDir: root},
@@ -137,7 +155,7 @@ func TestLoadFileSecurityRejections(t *testing.T) {
 			name: "group-writable rejected",
 			path: "writable.ps1",
 			opts: LoadOptions{RootDir: root},
-			want: "group/world-writable",
+			want: writableWant,
 		},
 		{
 			name: "oversize rejected",
@@ -159,6 +177,19 @@ func TestLoadFileSecurityRejections(t *testing.T) {
 		},
 	}
 
+	if hasFileSymlink {
+		tests = append(tests, struct {
+			name string
+			path string
+			opts LoadOptions
+			want string
+		}{
+			name: "symlink escape",
+			path: "link.ps1",
+			opts: LoadOptions{RootDir: root},
+			want: "symlink",
+		})
+	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := LoadFile(tc.path, tc.opts)

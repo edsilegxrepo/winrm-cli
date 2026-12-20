@@ -135,8 +135,11 @@ func BuildProxyFunc(cfg config.Config) (func(*http.Request) (*url.URL, error), e
 		return nil, nil
 	}
 	u, err := url.Parse(cfg.Proxy)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("invalid proxy URL %q", cfg.Proxy)
+	if err != nil {
+		return nil, errors.New("invalid proxy URL")
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("invalid proxy URL %q", u.Redacted())
 	}
 	return http.ProxyURL(u), nil
 }

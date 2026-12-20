@@ -334,14 +334,14 @@ CREDSSP_INSECURE=1 TIMEOUT=5s REMOTE_TMP='C:\Temp\winrm-stress' BENCH_MB=16 \
 ./scripts/e2e_winrm.sh
 ```
 
-### 9. Run combined CI gate + live E2E via `scripts/test.sh`
+### 9. Run combined CI gate + live E2E via `scripts/runtests.sh`
 
-`scripts/test.sh` runs `go vet` (Linux & Windows), `-race` unit tests with `>=80%` coverage enforcement, all linters, and (when `RUN_E2E=1`) invokes `e2e_winrm.sh` with `CREDSSP_INSECURE=1` defaulted:
+`scripts/runtests.sh` runs `go vet` (Linux & Windows), `-race` unit tests with `>=80%` coverage enforcement, all linters, and (when `RUN_E2E=1`) invokes `e2e_winrm.sh` with `CREDSSP_INSECURE=1` defaulted:
 
 ```bash
 RUN_E2E=1 HOST="$WIN_IP" TLS_NAME="$WIN_HOST" WINRM_USER="$WINRM_USER" \
 BENCH_MB=100 BENCH_CONCURRENCY=8 \
-bash scripts/test.sh
+bash scripts/runtests.sh
 ```
 
 ### 10. Verify host cleanliness after stress runs

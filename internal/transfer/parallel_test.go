@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -183,8 +184,11 @@ func TestParallelDownloadVerifiedAndRetry(t *testing.T) {
 		t.Fatalf("parallel downloaded bytes mismatch (%v)", err)
 	}
 	info, err := os.Stat(filepath.Join(dir, "par.bin"))
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("parallel downloaded perm = %v (%v), want 0600", info, err)
+	if err != nil {
+		t.Fatalf("stat parallel downloaded file: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("parallel downloaded perm = %v, want 0600", info.Mode().Perm())
 	}
 
 	// SHA-256 mismatch rejects commit and leaves no destination file.

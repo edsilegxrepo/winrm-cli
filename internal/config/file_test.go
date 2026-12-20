@@ -3,12 +3,15 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
 
 func TestLoadFileSecurityAndParsing(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.MakePrivateTempDir(t)
 
 	okPath := filepath.Join(dir, "winrm.json")
 	if err := os.WriteFile(okPath, []byte(`{"host":"file.example.com","port":5986,"https":true,"auth":"ntlm","encrypt":true,"timeout":"30s"}`), 0o600); err != nil {
@@ -45,13 +48,16 @@ func TestLoadFileSecurityAndParsing(t *testing.T) {
 		t.Fatalf("expected env to override file, got host=%q port=%d", cfg.Host, cfg.Port)
 	}
 
-	// Permissive mode rejected.
+	// Permissive mode / broad NTFS ACL rejected.
 	openPath := filepath.Join(dir, "open.json")
 	if err := os.WriteFile(openPath, []byte(`{"host":"x"}`), 0o644); err != nil {
 		t.Fatalf("write open config: %v", err)
 	}
-	if _, err := LoadFile(openPath); err == nil || !strings.Contains(err.Error(), "chmod 0600") {
-		t.Fatalf("expected 0600 error, got %v", err)
+	if runtime.GOOS == "windows" {
+		testutil.GrantUsersReadACE(t, openPath)
+	}
+	if _, err := LoadFile(openPath); err == nil || (!strings.Contains(err.Error(), "chmod 0600") && !strings.Contains(err.Error(), "NTFS ACL")) {
+		t.Fatalf("expected 0600/NTFS ACL error, got %v", err)
 	}
 
 	// Plaintext password field rejected by DisallowUnknownFields.
@@ -63,12 +69,15 @@ func TestLoadFileSecurityAndParsing(t *testing.T) {
 		t.Fatal("expected unknown field error for plaintext password in config")
 	}
 
-	// Symlink rejected.
+	// Symlink rejected (skip on unprivileged Windows lacking SeCreateSymbolicLinkPrivilege).
 	linkPath := filepath.Join(dir, "link.json")
 	if err := os.Symlink(okPath, linkPath); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	if _, err := LoadFile(linkPath); err == nil || !strings.Contains(err.Error(), "symlink") {
+		if runtime.GOOS == "windows" && testutil.IsSymlinkPrivError(err) {
+			t.Logf("skipping file symlink assertion on unprivileged Windows: %v", err)
+		} else {
+			t.Fatalf("symlink: %v", err)
+		}
+	} else if _, err := LoadFile(linkPath); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("expected symlink error, got %v", err)
 	}
 

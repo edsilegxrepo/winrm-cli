@@ -71,6 +71,9 @@ func RunWithOptions(ctx context.Context, args []string, opts Options) error {
 	case "gencert":
 		return runGenCert(args[1:], opts.Stdout)
 
+	case "encrypt-secret":
+		return runEncryptSecret(ctx, args[1:], opts)
+
 	case "completion":
 		return runCompletion(args[1:], opts.Stdout)
 
@@ -121,6 +124,7 @@ func printUsage(w io.Writer) {
   winrm-cli upload [flags] <local> <remote>
   winrm-cli download [flags] <remote> <local>
   winrm-cli gencert [flags]
+  winrm-cli encrypt-secret [flags]
   winrm-cli completion <bash|zsh|fish>
   winrm-cli version
   winrm-cli --version

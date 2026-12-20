@@ -9,9 +9,13 @@ import (
 	"crypto/x509/pkix"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/edsilegxrepo/winrm-cli/internal/fsutil"
+	"github.com/edsilegxrepo/winrm-cli/internal/testutil"
 )
 
 func TestGenerateECDSACurves(t *testing.T) {
@@ -137,16 +141,30 @@ func TestWriteFilesPermissionsAndOverwriteProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat cert: %v", err)
 	}
-	if perm := certInfo.Mode().Perm(); perm != 0o644 {
-		t.Fatalf("cert perm = %o, want 0644", perm)
+	if runtime.GOOS != "windows" {
+		if perm := certInfo.Mode().Perm(); perm != 0o644 {
+			t.Fatalf("cert perm = %o, want 0644", perm)
+		}
 	}
 
 	keyInfo, err := os.Stat(keyPath)
 	if err != nil {
 		t.Fatalf("stat key: %v", err)
 	}
-	if perm := keyInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("key perm = %o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := keyInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("key perm = %o, want 0600", perm)
+		}
+	} else {
+		kf, err := os.Open(keyPath)
+		if err != nil {
+			t.Fatalf("open key for ACL check: %v", err)
+		}
+		aclErr := fsutil.CheckConfigFile(kf, keyInfo, keyPath)
+		_ = kf.Close()
+		if aclErr != nil {
+			t.Fatalf("private key failed Windows NTFS ACL check: %v", aclErr)
+		}
 	}
 
 	if err := WriteFiles(certPath, keyPath, certPEM, keyPEM, false); err == nil {
@@ -163,9 +181,12 @@ func TestWriteFilesPermissionsAndOverwriteProtection(t *testing.T) {
 	}
 	linkPath := filepath.Join(dir, "link.pem")
 	if err := os.Symlink(target, linkPath); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	if err := WriteFiles(certPath, linkPath, certPEM, keyPEM, true); err == nil {
+		if runtime.GOOS == "windows" && testutil.IsSymlinkPrivError(err) {
+			t.Logf("skipping file symlink overwrite check on unprivileged Windows: %v", err)
+		} else {
+			t.Fatalf("symlink: %v", err)
+		}
+	} else if err := WriteFiles(certPath, linkPath, certPEM, keyPEM, true); err == nil {
 		t.Fatal("expected refusal when key path is a symlink")
 	}
 
@@ -191,8 +212,10 @@ func TestWriteFilesPermissionsAndOverwriteProtection(t *testing.T) {
 		t.Fatalf("expected no orphaned key at %s, stat err=%v", freshKey, err)
 	}
 
-	// Overwrite with force=true restores 0600 on key even if previous file had 0644.
-	if err := os.Chmod(keyPath, 0o644); err != nil {
+	// Overwrite with force=true restores owner-only permissions on key even if previous file was broadened.
+	if runtime.GOOS == "windows" {
+		testutil.GrantUsersReadACE(t, keyPath)
+	} else if err := os.Chmod(keyPath, 0o644); err != nil {
 		t.Fatalf("chmod: %v", err)
 	}
 	if err := WriteFiles(certPath, keyPath, certPEM, keyPEM, true); err != nil {
@@ -202,8 +225,20 @@ func TestWriteFilesPermissionsAndOverwriteProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat key after force: %v", err)
 	}
-	if perm := keyInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("key perm after force = %o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := keyInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("key perm after force = %o, want 0600", perm)
+		}
+	} else {
+		kf, err := os.Open(keyPath)
+		if err != nil {
+			t.Fatalf("open key after force for ACL check: %v", err)
+		}
+		aclErr := fsutil.CheckConfigFile(kf, keyInfo, keyPath)
+		_ = kf.Close()
+		if aclErr != nil {
+			t.Fatalf("private key after force failed Windows NTFS ACL check: %v", aclErr)
+		}
 	}
 
 	// Reject identical certificate and private key paths even with force=true.

@@ -115,7 +115,7 @@ Latest full 5-phase audit run via `code_audit.sh --auto --fix` (`2026-12-19`, **
 | :--- | :--- | :--- | :--- |
 | **1. Syntax / Style** | `gofumpt` | **PASS** | Formatted 13 Go files to canonical style. |
 | **1. Syntax / Style** | `golangci-lint` | **PASS** | `0 issues.` |
-| **1. Syntax / Style** | `shlint` (Bash) | **PASS** | `scripts/e2e_winrm.sh` and `scripts/test.sh` compliant. |
+| **1. Syntax / Style** | `shlint` (Bash) | **PASS** | `scripts/e2e_winrm.sh` and `scripts/runtests.sh` compliant. |
 | **1. Syntax / Style** | `pslint` (PSScriptAnalyzer v1.25.0) | **PASS** | Auto-fixed `scripts/winrm_env_setup.ps1` (1 style advisory: `PSAvoidUsingWriteHost`). |
 | **2. Logic / Safety** | `ast-grep` (Go & Bash) | **PASS** | `0 issues` (`go-audit.yml`, `bash-audit.yml`). |
 | **2. Logic / Safety** | `semgrep` | **TRIAGED (1)** | `internal/transport/transport.go:12` flags `math/rand/v2` — **intentional**, used strictly for non-cryptographic retry backoff jitter (`#nosec G404`). |
@@ -161,7 +161,9 @@ winrm-cli --version
 | `--auth` | `string` | `"basic"` | `WINRM_AUTH` / `auth` | Auth mode: `basic`, `ntlm`, `kerberos`, `credssp`, `cert`. |
 | `--username` | `string` | `""` | `WINRM_USERNAME` / `username` | Account username. |
 | `--password` | `string` | `""` | `WINRM_PASSWORD` / *(forbidden)* | Account password (discouraged; prefer `--password-env` or `--ask-pass`). |
-| `--password-env` | `string` | `""` | — / `password_env` | Environment variable containing account password. |
+| `--password-env` | `string` | `""` | — / `password_env` | Environment variable containing account password (auto-decrypts `v1:gcm:`). |
+| `--master-key-file` | `string` | `""` | `WINRM_MASTER_KEY_FILE` / `master_key_file` | Path to `secretprotector` master key file (or `-` for stdin when unused). |
+| `--master-key-env` | `string` | `""` *(fallback `SECRETPROTECTOR_MASTER_KEY`)* | `WINRM_MASTER_KEY_ENV` / `master_key_env` | Environment variable containing `secretprotector` master key. |
 | `--ask-pass` | `bool` | `false` | — / — | Prompt interactively for account password. |
 | `--encrypt` | `bool` | `false` | `WINRM_ENCRYPT` / `encrypt` | Enable SOAP message encryption (`ntlm` or `kerberos`). |
 | `--ntlm-min-key-bits` | `int` | `0` | `WINRM_NTLM_MIN_KEY_BITS` / `ntlm_min_key_bits` | Minimum NTLM encryption key bits: `0`, `40`, `56`, `128`. |
@@ -226,11 +228,65 @@ winrm-cli --version
 | `--out-key` | `string` | `"priv.pem"` | Output path for PEM private key (mode `0600`). |
 | `--force` | `bool` | `false` | Allow overwriting existing output files. |
 
+#### `encrypt-secret`
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--master-key-file` | `string` | `""` | Path to `secretprotector` master key file (or `-` when secret is prompted on TTY). |
+| `--master-key-env` | `string` | `""` *(fallback `SECRETPROTECTOR_MASTER_KEY`)* | Environment variable containing `secretprotector` master key. |
+| `--host` | `string` | `""` | Target hostname for canonical lowercase AAD binding (requires `--username`). |
+| `--username` | `string` | `""` | Target username for canonical lowercase AAD binding (requires `--host`). |
+| `--aad` | `string` | `""` | Explicit non-secret AAD override (mutually exclusive with `--host`/`--username`). |
+
 ### Config File & Environment Precedence
 
 Precedence: **CLI flags > `WINRM_*` environment variables > `--config` JSON file > defaults**.
 
-Config files (or `WINRM_CONFIG`) must be regular non-symlink files with mode `0600` (`mode & 0o077 == 0`). Plaintext `"password"` keys are rejected in JSON config files; use `WINRM_PASSWORD`, `--password-env`, or `--ask-pass`.
+Config files (or `WINRM_CONFIG`) must be regular non-symlink files with mode `0600` (`mode & 0o077 == 0`). Plaintext `"password"` keys are rejected in JSON config files; use `"encrypted_password"` (bound to `winrm-cli:<lowercase-host>:<lowercase-username>` AAD), `"encrypted_proxy"` (`nil` AAD), `WINRM_PASSWORD`, `--password-env`, or `--ask-pass`.
+
+### Protecting Local Secrets (`secretprotector`)
+
+1. **Generate and lock down a master key** (outside any temp or shared directory):
+   ```bash
+   # Linux / macOS
+   secretprotector -generate > ~/.config/winrm.key && chmod 0400 ~/.config/winrm.key
+   ```
+   ```powershell
+   # Windows PowerShell
+   secretprotector -generate > "$env:USERPROFILE\.config\winrm.key"
+   icacls "$env:USERPROFILE\.config\winrm.key" /inheritance:r /grant:r "$($env:USERNAME):(R)"
+   ```
+
+2. **Encrypt credentials** — both workflows produce identical `v1:gcm:` ciphertexts compatible with `encrypted_password`:
+   ```bash
+   # Recommended — builds canonical lowercase host/user AAD automatically (reads from stdin or TTY prompt)
+   winrm-cli encrypt-secret --master-key-file ~/.config/winrm.key --host host01 --username admin
+
+   # Equivalent standalone secretprotector CLI (v0.1.1+)
+   secretprotector -key-file ~/.config/winrm.key -aad "winrm-cli:host01:admin" -encrypt -
+
+   # Proxy credentials use nil AAD (shared across fleet)
+   winrm-cli encrypt-secret --master-key-file ~/.config/winrm.key
+   ```
+
+3. **Store in a `0600` JSON config file:**
+   ```json
+   {
+     "host": "host01",
+     "https": true,
+     "require_https": true,
+     "auth": "ntlm",
+     "username": "admin",
+     "encrypted_password": "v1:gcm:...",
+     "encrypted_proxy": "v1:gcm:...",
+     "master_key_file": "/home/ops/.config/winrm.key"
+   }
+   ```
+
+Run `winrm-cli check --config winrm.json` (text or `--json`) to verify master-key permissions, decryption, and AAD binding before DNS/TCP/TLS probing begins.
+
+- **Master-key precedence & proxy override:** No raw `--master-key` flag is exposed; precedence is `--master-key-file` > `--master-key-env` > config `master_key_file` > config `master_key_env` > `SECRETPROTECTOR_MASTER_KEY`. Defining both `"proxy"` and `"encrypted_proxy"` in the same JSON file is rejected; across layers, `--proxy` > `WINRM_PROXY` > config (skipping decryption when overridden).
+- **Key rotation:** Decrypt and re-encrypt secrets under a new master key (`v1:gcm:` reserves room for future algorithm rotation).
+- **Scope:** mTLS `--client-key` and Kerberos credential caches remain OS-permission protected and are not re-wrapped by `secretprotector`.
 
 ### HTTPS Enforcement
 
@@ -253,10 +309,10 @@ Pre-execution and transport failures use granular codes (`3–9`) and emit match
 | `2` | `usage` | CLI usage, flag/config validation, or script policy rejection |
 | `3` | `network` | DNS, TCP unreachable, proxy/SOCKS5 dial error |
 | `4` | `tls` | TLS handshake, untrusted CA, SAN mismatch, expired/not-yet-valid cert |
-| `5` | `auth` | HTTP 401/403, bad credentials, Kerberos/CredSSP/cert auth failure |
+| `5` | `auth` | HTTP 401/403, bad credentials, Kerberos/CredSSP/cert auth failure, or missing/invalid master key |
 | `6` | `timeout` | `--cmd-timeout` deadline exceeded or `SIGINT`/`SIGTERM` cancellation |
-| `7` | `integrity` | SHA-256 mismatch (transfer or `--script-sha256` pin) |
-| `8` | `local_io` | Local file I/O, permission, symlink/TOCTOU, overwrite guard |
+| `7` | `integrity` | SHA-256 mismatch (transfer / `--script-sha256` pin), tampered ciphertext, wrong key, or AAD mismatch |
+| `8` | `local_io` | Local file I/O, permission/ACL, symlink/TOCTOU, insecure key-file location, overwrite guard |
 | `9` | `wsman_fault` | Structured `*winrm.ExecuteCommandError` SOAP fault |
 | *N* | `remote_exit` | Exact non-zero remote exit code (`exec`, `script`) |
 

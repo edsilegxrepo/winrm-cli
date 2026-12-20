@@ -2,6 +2,7 @@ package config
 
 import (
 	"cmp"
+	"context"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
@@ -15,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 )
 
 // AuthMode identifies the WinRM authentication transport.
@@ -167,6 +170,11 @@ type Config struct {
 	PasswordSet       bool
 	EnvPasswordSet    bool
 	PasswordEnv       string
+	EncryptedPassword string
+	MasterKeyFile     string
+	MasterKeyFileSet  bool
+	MasterKeyEnv      string
+	MasterKeyEnvSet   bool
 	AskPass           bool
 	Encrypt           bool
 	NTLMMinKeyBits    int
@@ -187,6 +195,9 @@ type Config struct {
 	Locale            string
 	EnvelopeSize      int
 	Proxy             string
+	EncryptedProxy    string
+	ProxySet          bool
+	EnvProxySet       bool
 	SOCKS5            string
 	Retries           int
 	JSON              bool
@@ -203,6 +214,8 @@ type Config struct {
 	// RequireCommand toggles whether a positional command (or --ps-file) is required.
 	// False for read-only subcommands like `check`.
 	RequireCommand bool
+	// StdinConsumed marks non-TTY stdin already reserved for command input (blocks --master-key-file -).
+	StdinConsumed bool
 	// SetFlags tracks explicitly passed CLI flags (used to reject inapplicable flags).
 	SetFlags map[string]bool
 	// EnvLookup optionally overrides os.LookupEnv for deterministic testing.
@@ -239,7 +252,7 @@ func (c Config) isSet(name string) bool {
 
 // hasPasswordAuth returns true when explicit username/password credentials were supplied.
 func (c Config) hasPasswordAuth() bool {
-	return c.PasswordSet || c.EnvPasswordSet || c.PasswordEnv != "" || c.AskPass || strings.TrimSpace(c.Username) != ""
+	return c.PasswordSet || c.EnvPasswordSet || c.PasswordEnv != "" || c.EncryptedPassword != "" || c.AskPass || strings.TrimSpace(c.Username) != ""
 }
 
 // EffectivePort resolves the target TCP port (5986 for HTTPS, 5985 for HTTP when unset).
@@ -311,15 +324,54 @@ func (c Config) IsIPHost() bool {
 // ResolvePassword reads the password from PasswordEnv or PromptPassword if configured.
 // It returns a copy of Config with Password populated without mutating global state.
 func (c Config) ResolvePassword() (Config, error) {
-	if c.PasswordEnv != "" {
+	return c.ResolveSecrets(context.Background())
+}
+
+// ResolveSecrets resolves password and encrypted_proxy secrets using internal/secrets.
+// Any v1:gcm: value in encrypted_password, encrypted_proxy (when not overridden),
+// WINRM_PASSWORD, or --password-env is decrypted or fails fast before any network call.
+func (c Config) ResolveSecrets(ctx context.Context) (Config, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	keyOpts := secrets.Options{
+		KeyEnv:    c.MasterKeyEnv,
+		KeyEnvSet: c.MasterKeyEnvSet,
+		KeyFile:   c.MasterKeyFile,
+	}
+
+	if c.EncryptedPassword != "" {
+		opts := keyOpts
+		opts.AAD = secrets.HostUserAAD(c.Host, c.Username)
+		plain, err := secrets.Decrypt(ctx, c.EncryptedPassword, opts)
+		if err != nil {
+			return c, err
+		}
+		defer secrets.ZeroBuffer(plain)
+		c.Password = string(plain)
+	} else if c.PasswordEnv != "" {
 		val, ok := c.lookupEnv(c.PasswordEnv)
 		if !ok {
 			return c, fmt.Errorf("environment variable %q specified by --password-env is not set", c.PasswordEnv)
 		}
-		c.Password = val
-		return c, nil
-	}
-	if c.AskPass {
+		if secrets.IsEncrypted(val) {
+			plain, err := secrets.Decrypt(ctx, val, keyOpts)
+			if err != nil {
+				return c, err
+			}
+			defer secrets.ZeroBuffer(plain)
+			c.Password = string(plain)
+		} else {
+			c.Password = val
+		}
+	} else if c.EnvPasswordSet && secrets.IsEncrypted(c.Password) {
+		plain, err := secrets.Decrypt(ctx, c.Password, keyOpts)
+		if err != nil {
+			return c, err
+		}
+		defer secrets.ZeroBuffer(plain)
+		c.Password = string(plain)
+	} else if c.AskPass {
 		if c.PromptPassword == nil {
 			return c, errors.New("interactive password prompt is unavailable")
 		}
@@ -328,9 +380,38 @@ func (c Config) ResolvePassword() (Config, error) {
 			return c, fmt.Errorf("read password: %w", err)
 		}
 		c.Password = val
-		return c, nil
 	}
+
+	if !c.ProxySet && !c.EnvProxySet && c.EncryptedProxy != "" {
+		plain, err := secrets.Decrypt(ctx, c.EncryptedProxy, keyOpts)
+		if err != nil {
+			return c, err
+		}
+		defer secrets.ZeroBuffer(plain)
+		proxyVal := string(plain)
+		if err := validateProxyURL(proxyVal, "encrypted_proxy"); err != nil {
+			return c, err
+		}
+		c.Proxy = proxyVal
+	}
+
 	return c, nil
+}
+
+func validateProxyURL(raw, source string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		// Never echo raw proxy URLs on parse errors (may contain embedded credentials).
+		return fmt.Errorf("invalid %s URL (expected http://host:port or https://host:port)", source)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid %s URL %q (expected http://host:port or https://host:port)", source, u.Redacted())
+	}
+	return nil
+}
+
+func (c Config) hasEffectiveProxy() bool {
+	return c.Proxy != "" || (c.EncryptedProxy != "" && !c.ProxySet && !c.EnvProxySet)
 }
 
 // Validate checks every constraint and returns all violations joined with errors.Join.
@@ -396,24 +477,32 @@ func (c Config) validateCredentialsAndProxy() []error {
 	pwSources := 0
 	// Allow --password-env WINRM_PASSWORD even when WINRM_PASSWORD is already set in env.
 	envPw := c.EnvPasswordSet && strings.TrimSpace(c.PasswordEnv) != "WINRM_PASSWORD"
-	for _, set := range []bool{c.PasswordSet, envPw, c.PasswordEnv != "", c.AskPass} {
+	for _, set := range []bool{c.PasswordSet, envPw, c.PasswordEnv != "", c.EncryptedPassword != "", c.AskPass} {
 		if set {
 			pwSources++
 		}
 	}
 	if pwSources > 1 {
-		errs = append(errs, errors.New("--password, --password-env, --ask-pass, and WINRM_PASSWORD are mutually exclusive"))
+		errs = append(errs, errors.New("--password, --password-env, encrypted_password, --ask-pass, and WINRM_PASSWORD are mutually exclusive"))
+	}
+	if c.EncryptedPassword != "" && !secrets.IsEncrypted(c.EncryptedPassword) {
+		errs = append(errs, fmt.Errorf("encrypted_password must start with %s", secrets.EncryptedPrefix))
+	}
+	if !c.ProxySet && !c.EnvProxySet && c.EncryptedProxy != "" && !secrets.IsEncrypted(c.EncryptedProxy) {
+		errs = append(errs, fmt.Errorf("encrypted_proxy must start with %s", secrets.EncryptedPrefix))
+	}
+	if strings.TrimSpace(c.MasterKeyFile) == "-" && c.StdinConsumed {
+		errs = append(errs, errors.New("--master-key-file - cannot be used when exec reads non-TTY stdin"))
 	}
 	if (c.ClientCert == "") != (c.ClientKey == "") {
 		errs = append(errs, errors.New("--client-cert and --client-key must be provided together"))
 	}
-	if c.Proxy != "" && c.SOCKS5 != "" {
+	if c.hasEffectiveProxy() && c.SOCKS5 != "" {
 		errs = append(errs, errors.New("--proxy and --socks5 are mutually exclusive"))
 	}
 	if c.Proxy != "" {
-		u, err := url.Parse(c.Proxy)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			errs = append(errs, fmt.Errorf("invalid --proxy URL %q (expected http://host:port or https://host:port)", c.Proxy))
+		if err := validateProxyURL(c.Proxy, "--proxy"); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if c.SOCKS5 != "" {
@@ -498,7 +587,7 @@ func (c Config) validateProxySupport() []error {
 	if c.SOCKS5 != "" && (c.Auth == AuthKerberos || (c.Auth == AuthNTLM && c.Encrypt)) {
 		errs = append(errs, fmt.Errorf("--socks5 is not supported with --auth %s (encrypt=%v): upstream winrm library lacks a dialer constructor", c.Auth, c.Encrypt))
 	}
-	if c.Proxy != "" && (c.Auth == AuthKerberos || c.Auth == AuthCert || (c.Auth == AuthNTLM && c.Encrypt)) {
+	if c.hasEffectiveProxy() && (c.Auth == AuthKerberos || c.Auth == AuthCert || (c.Auth == AuthNTLM && c.Encrypt)) {
 		errs = append(errs, fmt.Errorf("--proxy is not supported with --auth %s (encrypt=%v): upstream winrm library lacks a proxy constructor", c.Auth, c.Encrypt))
 	}
 	return errs
@@ -526,8 +615,8 @@ func (c Config) validateAuthMode() []error {
 			errs = append(errs, errors.New("--encrypt is not supported with --auth credssp (CredSSP always encrypts via its TLS tunnel)"))
 		}
 	case AuthKerberos:
-		if c.CCache != "" && (c.PasswordSet || c.EnvPasswordSet || c.PasswordEnv != "" || c.AskPass) {
-			errs = append(errs, errors.New("--ccache is mutually exclusive with --password/--password-env/--ask-pass/WINRM_PASSWORD"))
+		if c.CCache != "" && (c.PasswordSet || c.EnvPasswordSet || c.PasswordEnv != "" || c.EncryptedPassword != "" || c.AskPass) {
+			errs = append(errs, errors.New("--ccache is mutually exclusive with --password/--password-env/encrypted_password/--ask-pass/WINRM_PASSWORD"))
 		}
 		if c.EffectiveCCache() == "" && strings.TrimSpace(c.Realm) == "" {
 			errs = append(errs, errors.New("--auth kerberos without --ccache or KRB5CCNAME requires --realm"))

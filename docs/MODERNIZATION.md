@@ -332,7 +332,7 @@ winrm-cli/
 ## 8. Verification Checklist
 
 - [x] `go vet ./...` passes cleanly.
-- [x] `go test ./...` passes cleanly (all migrated + new tests; `scripts/test.sh` runs `go vet` for Linux & Windows, `-race -coverprofile` enforcing `>=80%`, `golangci-lint`, `staticcheck`, `gosec`, `nilness`, and `shellcheck` — **`82.3%` total statement coverage**, all 5 linters `0 issues`, `govulncheck`: `No vulnerabilities found`).
+- [x] `go test ./...` passes cleanly (all migrated + new tests; `scripts/runtests.sh` runs `go vet` for Linux & Windows, `-race -coverprofile` enforcing `>=80%`, `golangci-lint`, `staticcheck`, `gosec`, `nilness`, and `shellcheck` — **`82.3%` total statement coverage**, all 5 linters `0 issues`, `govulncheck`: `No vulnerabilities found`).
 - [x] `winrm-cli --version` prints injected version string matching `%{pkgver}`.
 - [x] Linux static binary has no `PT_INTERP` (`pkg-verify.sh check`).
 - [x] Windows PE32+ binary passes `pkg-verify.sh check-win`.

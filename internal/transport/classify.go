@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/edsilegxrepo/winrm-cli/internal/config"
+	"github.com/edsilegxrepo/winrm-cli/internal/secrets"
 	"github.com/masterzen/winrm"
 )
 
@@ -25,6 +26,17 @@ func ClassifyError(err error) (int, string) {
 	}
 	if _, ok := errors.AsType[*winrm.ExecuteCommandError](err); ok {
 		return config.ExitWSManFault, config.ErrorCodeLabel(config.ExitWSManFault)
+	}
+	// Check typed secrets sentinels before substring matching so ACL/key messages
+	// (which may contain "access" or "denied") are never misclassified as ExitAuth.
+	if errors.Is(err, secrets.ErrKeyAuth) {
+		return config.ExitAuth, config.ErrorCodeLabel(config.ExitAuth)
+	}
+	if errors.Is(err, secrets.ErrIntegrity) {
+		return config.ExitIntegrity, config.ErrorCodeLabel(config.ExitIntegrity)
+	}
+	if errors.Is(err, secrets.ErrKeyIO) {
+		return config.ExitLocalIO, config.ErrorCodeLabel(config.ExitLocalIO)
 	}
 	if isTLSError(err) {
 		return config.ExitTLS, config.ErrorCodeLabel(config.ExitTLS)

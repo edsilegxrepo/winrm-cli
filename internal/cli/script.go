@@ -51,7 +51,7 @@ func runScript(ctx context.Context, args []string, opts Options) error {
 		return emitScriptDryRun(cfg, loaded, cmds, opts)
 	}
 
-	cfg, err = validateAndResolve(cfg, opts.Stderr, true)
+	cfg, err = validateAndResolve(ctx, cfg, opts.Stderr, true)
 	if err != nil {
 		return err
 	}
